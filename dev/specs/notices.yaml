@@ -1,0 +1,18 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: noisy
+spec:
+  zone: dev-1
+  services:
+    # Runs long enough to count as started, then stops, again and again.
+    flaky:
+      image: docker.io/library/busybox:1.36
+      command: [sh, -c, "sleep 12; echo giving up; exit 7"]
+  jobs:
+    broken:
+      image: docker.io/library/busybox:1.36
+      command: [sh, -c, "echo cannot do it; exit 3"]
+    also-broken:
+      image: docker.io/library/busybox:1.36
+      command: [sh, -c, "exit 4"]

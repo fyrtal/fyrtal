@@ -1,0 +1,15 @@
+[package]
+name = "fyrtal-import"
+description = "Turns another platform's configuration (Compose, Heroku, Fly, Kubernetes) into a Fyrtal application spec"
+version.workspace = true
+license = "AGPL-3.0-only"
+repository = "https://github.com/fyrtal/fyrtal"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fyrtal-spec = { path = "../fyrtal-spec" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+toml = { version = "1", features = ["preserve_order"] }

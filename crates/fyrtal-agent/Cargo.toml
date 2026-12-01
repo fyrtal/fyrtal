@@ -1,0 +1,21 @@
+[package]
+name = "fyrtal-agent"
+description = "Fyrtal host agent: keeps the pods on one host matching what the control plane wants"
+version.workspace = true
+license = "AGPL-3.0-only"
+repository = "https://github.com/fyrtal/fyrtal"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fyrtal-pki = { path = "../fyrtal-pki" }
+fyrtal-seal = { path = "../fyrtal-seal" }
+fyrtal-spec = { path = "../fyrtal-spec" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "process", "signal", "time", "sync", "fs", "io-util", "net"] }

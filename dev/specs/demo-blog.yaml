@@ -1,0 +1,24 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: blog
+spec:
+  zone: dev-1
+  services:
+    web:
+      image: docker.io/library/busybox:1.36
+      command:
+        - sh
+        - -c
+        - echo "blog" > /tmp/index.html; exec httpd -f -p 8080 -h /tmp
+      port: 8080
+      replicas: 2
+      public: true
+      uses: [render]
+    render:
+      image: docker.io/library/busybox:1.36
+      command:
+        - sh
+        - -c
+        - echo "render" > /tmp/index.html; exec httpd -f -p 9000 -h /tmp
+      port: 9000

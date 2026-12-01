@@ -1,0 +1,27 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: notes
+spec:
+  zone: dev-1
+  databases:
+    main:
+      engine: postgres
+      storage: 500Mi
+      resources:
+        cpu: 0.5
+        memory: 600Mi
+  services:
+    app:
+      # The PostgreSQL image, only because it contains psql.
+      image: docker.io/library/postgres:17
+      command:
+        - bash
+        - -c
+        - |
+          until psql "$DATABASE_URL" -qc "create table if not exists notes (id serial primary key, body text)"; do sleep 1; done
+          while true; do
+            psql "$DATABASE_URL" -Atc "insert into notes (body) values ('tick') returning id" || echo "insert failed"
+            sleep 1
+          done
+      uses: [main]

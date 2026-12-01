@@ -1,0 +1,37 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: tally
+spec:
+  zone: dev-1
+  services:
+    # Does nothing by itself; the checks run commands in it. The Redis image,
+    # because it has redis-cli.
+    app:
+      image: docker.io/library/redis:7
+      command: [sleep, infinity]
+      resources:
+        cpu: 0.2
+        memory: 128Mi
+      uses: [counter]
+  jobs:
+    # Every minute, adds one to a number kept in Redis.
+    tick:
+      image: docker.io/library/redis:7
+      run: schedule
+      schedule: "* * * * *"
+      command: [sh, -c, 'echo "the count is now $(redis-cli -u "$REDIS_URL" --no-auth-warning incr ticks)"']
+      uses: [counter]
+    # Takes longer than the minute between two of its turns.
+    slow:
+      image: docker.io/library/busybox:1.36
+      run: schedule
+      schedule: "* * * * *"
+      command: [sleep, "100"]
+  databases:
+    counter:
+      engine: redis
+      storage: 200Mi
+      resources:
+        cpu: 0.2
+        memory: 128Mi

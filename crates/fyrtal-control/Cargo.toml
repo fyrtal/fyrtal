@@ -1,0 +1,18 @@
+[package]
+name = "fyrtal-control"
+description = "Fyrtal standalone control plane + UI: self-hosted orchestrator without commercial/SaaS modules"
+version.workspace = true
+license = "AGPL-3.0-only"
+repository = "https://github.com/fyrtal/fyrtal"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fyrtal-acme = { path = "../fyrtal-acme" }
+fyrtal-core = { path = "../fyrtal-core" }
+fyrtal-seal = { path = "../fyrtal-seal" }
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }

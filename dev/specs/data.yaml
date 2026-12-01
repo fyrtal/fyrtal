@@ -1,0 +1,23 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: ledger
+spec:
+  zone: dev-1
+  services:
+    # Does nothing by itself; the checks run commands in it. The PostgreSQL
+    # image, because it has psql and a shell.
+    app:
+      image: docker.io/library/postgres:17
+      command: [sleep, infinity]
+      resources:
+        cpu: 0.2
+        memory: 256Mi
+      uses: [main]
+  databases:
+    main:
+      engine: postgres
+      storage: 300Mi
+      resources:
+        cpu: 0.5
+        memory: 512Mi

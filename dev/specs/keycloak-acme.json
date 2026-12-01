@@ -1,0 +1,38 @@
+{
+  "realm": "acme",
+  "enabled": true,
+  "sslRequired": "none",
+  "clients": [
+    {
+      "clientId": "fyrtal-console",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "dev-oidc-client-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://fyrtal-test-control:7000/v1/auth/oidc/callback"],
+      "attributes": { "pkce.code.challenge.method": "S256" }
+    }
+  ],
+  "users": [
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@acme.dev",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Builder",
+      "credentials": [{ "type": "password", "value": "bob-dev-password", "temporary": false }]
+    },
+    {
+      "username": "mallory",
+      "enabled": true,
+      "email": "mallory@elsewhere.dev",
+      "emailVerified": true,
+      "firstName": "Mallory",
+      "lastName": "Outside",
+      "credentials": [{ "type": "password", "value": "mallory-dev-password", "temporary": false }]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+[package]
+name = "fyrtal-acme"
+description = "Fyrtal public certificates: an ACME (RFC 8555) client for Let's Encrypt with the HTTP-01 challenge"
+version.workspace = true
+license = "AGPL-3.0-only"
+repository = "https://github.com/fyrtal/fyrtal"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+# Same TLS features as fyrtal-agent, so the workspace builds one TLS stack.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }

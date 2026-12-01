@@ -1,0 +1,14 @@
+# A spec as it sits in a repository: the image's tag is filled in by the pipeline.
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: site
+spec:
+  zone: dev-1
+  services:
+    web:
+      image: docker.io/library/busybox:${TAG}
+      port: 8080
+      command: [sh, -c, "echo built-${TAG} > /tmp/index.html; exec httpd -f -p 8080 -h /tmp"]
+      health:
+        path: /index.html

@@ -1,0 +1,13 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: dev-1
+  services:
+    web:
+      image: docker.io/library/busybox:1.36
+      replicas: 0
+      resources:
+        memory: 12 potatoes
+      uses: [nothing]

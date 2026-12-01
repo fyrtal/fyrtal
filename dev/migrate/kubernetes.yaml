@@ -1,0 +1,128 @@
+# A small application as `helm template` or `kustomize build` would print it:
+# a web front end, an API behind a Service, a database, a nightly job.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: front-config}
+data:
+  API_URL: http://api/
+  GREETING: hello
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: front-secrets}
+stringData:
+  SESSION_SECRET: not-so-secret-either
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: front}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: front}}
+  template:
+    metadata: {labels: {app: front}}
+    spec:
+      containers:
+        - name: linkerd-proxy
+          image: cr.l5d.io/linkerd/proxy:stable-2.14
+        - name: front
+          image: docker.io/library/busybox:1.36
+          args: [sh, -c, "echo front > /tmp/index.html; exec httpd -f -p 8080 -h /tmp"]
+          ports: [{name: http, containerPort: 8080}]
+          envFrom:
+            - configMapRef: {name: front-config}
+          env:
+            - name: SESSION_SECRET
+              valueFrom: {secretKeyRef: {name: front-secrets, key: SESSION_SECRET}}
+            - name: DATABASE_URL
+              value: postgres://shop:devpassword@db:5432/shop
+          readinessProbe:
+            httpGet: {path: /index.html, port: http}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: front}
+spec:
+  selector: {app: front}
+  ports: [{port: 80, targetPort: http}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: front}
+spec:
+  rules:
+    - host: kube.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: front, port: {number: 80}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api-server}
+spec:
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      containers:
+        - name: api
+          image: docker.io/library/busybox:1.36
+          args: [sh, -c, "echo api > /tmp/index.html; exec httpd -f -p 9000 -h /tmp"]
+          ports: [{containerPort: 9000}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api}
+spec:
+  selector: {app: api}
+  ports: [{port: 80, targetPort: 9000}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db}
+spec:
+  serviceName: db
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports: [{containerPort: 5432}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 250Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: db}
+spec:
+  selector: {app: db}
+  ports: [{port: 5432}]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly}
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: nightly
+              image: docker.io/library/busybox:1.36
+              args: [sh, -c, "echo done"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny}
+spec: {podSelector: {}}

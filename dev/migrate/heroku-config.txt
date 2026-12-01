@@ -1,0 +1,5 @@
+=== blog Config Vars
+
+RAILS_ENV:       production
+SECRET_KEY_BASE: 0f3c9a71d2
+STRIPE_API_KEY:  sk_test_123

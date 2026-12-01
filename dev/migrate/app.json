@@ -1,0 +1,13 @@
+{
+  "name": "blog",
+  "addons": ["heroku-postgresql:essential-0", "heroku-redis:mini"],
+  "env": {
+    "RAILS_ENV": { "value": "production" },
+    "SECRET_KEY_BASE": { "generator": "secret" },
+    "STRIPE_API_KEY": { "required": true }
+  },
+  "formation": {
+    "web": { "quantity": 2, "size": "standard-1x" },
+    "worker": { "quantity": 1, "size": "standard-1x" }
+  }
+}

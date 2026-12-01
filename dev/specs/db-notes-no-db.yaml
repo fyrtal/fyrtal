@@ -1,0 +1,10 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: notes
+spec:
+  zone: dev-1
+  services:
+    app:
+      image: docker.io/library/postgres:17
+      command: [sleep, "86400"]

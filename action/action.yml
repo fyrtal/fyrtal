@@ -1,0 +1,77 @@
+name: Deploy to Fyrtal
+description: Applies a Fyrtal spec and waits until the deploy has ended. The job fails when the deploy does.
+
+inputs:
+  url:
+    description: Address of the Fyrtal installation, such as https://console.example.com
+    required: true
+  token:
+    description: An API token that may deploy the project. Keep it in the repository's secrets.
+    required: true
+  file:
+    description: The spec to apply
+    default: fyrtal.yaml
+  set:
+    description: >-
+      Values for ${NAME} placeholders in the spec, one NAME=VALUE per line.
+      Placeholders not named here are taken from the job's environment,
+      so ${GITHUB_SHA} works without being listed.
+    default: ""
+  timeout:
+    description: Seconds to wait for the deploy before the job gives up; the deploy itself goes on
+    default: "1800"
+  ca:
+    description: A certificate authority to trust besides the usual ones, in PEM form, for an installation that issues its own certificates
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # The installation hands out the command line that matches it, so there is
+    # no version to choose and nothing to download from anywhere else.
+    - name: Get the Fyrtal command line
+      shell: bash
+      env:
+        FYRTAL_URL: ${{ inputs.url }}
+        FYRTAL_CA: ${{ inputs.ca }}
+      run: |
+        set -euo pipefail
+        case "$(uname -m)" in
+          x86_64) arch=amd64 ;;
+          aarch64|arm64) arch=arm64 ;;
+          *) echo "::error::no Fyrtal command line for $(uname -m)"; exit 1 ;;
+        esac
+        os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        ca=()
+        if [ -n "$FYRTAL_CA" ]; then
+          printf '%s\n' "$FYRTAL_CA" > "$RUNNER_TEMP/fyrtal-ca.pem"
+          # Combine with system CA bundle when available so redirects to public CAs keep working.
+          if [ -r /etc/ssl/certs/ca-certificates.crt ]; then
+            cat /etc/ssl/certs/ca-certificates.crt "$RUNNER_TEMP/fyrtal-ca.pem" > "$RUNNER_TEMP/fyrtal-ca-bundle.pem"
+            ca=(--cacert "$RUNNER_TEMP/fyrtal-ca-bundle.pem")
+          else
+            ca=(--cacert "$RUNNER_TEMP/fyrtal-ca.pem")
+          fi
+          echo "FYRTAL_CA_FILE=$RUNNER_TEMP/fyrtal-ca.pem" >> "$GITHUB_ENV"
+        fi
+        curl -fsSL "${ca[@]}" "${FYRTAL_URL%/}/cli/fyrtal-$os-$arch" -o "$RUNNER_TEMP/fyrtal"
+        chmod +x "$RUNNER_TEMP/fyrtal"
+        "$RUNNER_TEMP/fyrtal" --version
+
+    - name: Deploy
+      shell: bash
+      env:
+        FYRTAL_URL: ${{ inputs.url }}
+        FYRTAL_TOKEN: ${{ inputs.token }}
+        FYRTAL_SPEC: ${{ inputs.file }}
+        FYRTAL_SET: ${{ inputs.set }}
+        FYRTAL_TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        set -euo pipefail
+        args=()
+        while IFS= read -r pair; do
+          pair="${pair%$'\r'}"
+          [[ -z "${pair//[[:space:]]/}" ]] && continue
+          args+=(--set "$pair")
+        done <<< "$FYRTAL_SET"
+        "$RUNNER_TEMP/fyrtal" deploy --file "$FYRTAL_SPEC" --timeout "$FYRTAL_TIMEOUT" "${args[@]}"

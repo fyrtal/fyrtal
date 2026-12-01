@@ -1,0 +1,15 @@
+[package]
+name = "fyrtal-dbtool"
+description = "Backs databases up to S3, encrypted, and brings them back: dumps, base backups, WAL archiving and point-in-time recovery"
+version.workspace = true
+license = "AGPL-3.0-only"
+repository = "https://github.com/fyrtal/fyrtal"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "fs", "time"] }

@@ -1,0 +1,13 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: huge
+spec:
+  zone: dev-1
+  services:
+    web:
+      image: docker.io/library/busybox:1.36
+      replicas: 50
+      resources:
+        cpu: 20
+        memory: 64Gi

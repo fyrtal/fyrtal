@@ -1,0 +1,10 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: NAME
+spec:
+  zone: dev-1
+  services:
+    web:
+      # Nothing listens there, so the pull fails at once and the deploy with it.
+      image: localhost:1/nothing:1

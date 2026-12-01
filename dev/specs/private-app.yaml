@@ -1,0 +1,15 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: PROJECT
+spec:
+  zone: dev-1
+  services:
+    app:
+      # An image only a logged-in user of the registry can download.
+      image: REGISTRY/acme/app:1
+      port: 8080
+      command:
+        - sh
+        - -c
+        - echo "private app" > /tmp/index.html; exec httpd -f -p 8080 -h /tmp

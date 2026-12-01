@@ -1,0 +1,14 @@
+[package]
+name = "fyrtal-pki"
+description = "Fyrtal identities: one CA per project, one short-lived certificate per service"
+version.workspace = true
+license = "AGPL-3.0-only"
+repository = "https://github.com/fyrtal/fyrtal"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+time = "0.3"
+x509-parser = { version = "0.16", features = ["verify"] }

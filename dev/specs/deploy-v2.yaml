@@ -1,0 +1,46 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: store
+spec:
+  zone: dev-1
+  databases:
+    main:
+      engine: postgres
+      storage: 300Mi
+      resources:
+        cpu: 0.5
+        memory: 512Mi
+  jobs:
+    migrate:
+      # The PostgreSQL image, only because it contains psql.
+      image: docker.io/library/postgres:17
+      run: beforeDeploy
+      timeoutSeconds: 60
+      command:
+        - bash
+        - -c
+        - |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qc "create table if not exists migrations (version text); insert into migrations values ('v2')" && echo "migrated to v2"
+      uses: [main]
+  services:
+    web:
+      image: docker.io/library/busybox:1.36
+      replicas: 2
+      port: 8080
+      command:
+        - sh
+        - -c
+        - echo "web v2 $(hostname)" > /tmp/index.html; exec httpd -f -p 8080 -h /tmp
+      health:
+        path: /index.html
+        intervalSeconds: 1
+    # Asks web five times a second and writes down every answer, so a request
+    # that fails during a deploy is on record.
+    client:
+      image: docker.io/library/busybox:1.36
+      command:
+        - sh
+        - -c
+        - while true; do wget -q -T 2 -O - "$WEB_URL/index.html" 2>/dev/null || echo FAILED; sleep 0.2; done
+      uses: [web]
