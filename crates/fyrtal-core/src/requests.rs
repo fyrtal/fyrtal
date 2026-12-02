@@ -57,7 +57,7 @@ impl Drop for WaitGuard<'_> {
 
 impl Requests {
     /// Queues a question for a host and waits for its answer.
-    async fn ask(&self, host: Uuid, question: Value) -> Option<Value> {
+    pub async fn ask(&self, host: Uuid, question: Value) -> Option<Value> {
         self.ask_within(host, question, ANSWER_TIMEOUT).await
     }
 

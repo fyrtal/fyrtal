@@ -88,6 +88,9 @@ struct Route {
 #[derive(Debug, Default)]
 pub struct Table {
     routes: HashMap<String, Route>,
+    /// Index of every active backend IPv6 address → backend SocketAddr, used for
+    /// stateless QUIC-LB SCID routing while preventing open UDP reflection.
+    backends_by_ip: HashMap<Ipv6Addr, SocketAddr>,
     challenges: HashMap<String, String>,
     key: Option<Vec<u8>>,
 }
@@ -101,19 +104,33 @@ impl Table {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let file: RoutesFile = serde_json::from_slice(bytes)?;
         let mut routes = HashMap::new();
+        let mut backends_by_ip = HashMap::new();
         for (host, addresses) in file.routes {
             let name = normalise_host(&host).ok_or_else(|| anyhow!("{host:?} is not a host name"))?;
             let backends = addresses
                 .iter()
                 .map(|a| a.parse().with_context(|| format!("backend {a:?} of {host} is not an address with a port")))
                 .collect::<Result<Vec<SocketAddr>>>()?;
+            for &addr in &backends {
+                let ip = match addr.ip() {
+                    IpAddr::V6(v6) => v6,
+                    IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                };
+                backends_by_ip.insert(ip, addr);
+            }
             routes.insert(name, Route { backends, next: AtomicUsize::new(0) });
         }
         let key = match &file.key {
             Some(text) => Some(from_hex(text).ok_or_else(|| anyhow!("the signing key is not hexadecimal"))?),
             None => None,
         };
-        Ok(Self { routes, challenges: file.challenges, key })
+        Ok(Self { routes, backends_by_ip, challenges: file.challenges, key })
+    }
+
+    /// Resolves an active backend SocketAddr by its IPv6 (or IPv4-mapped IPv6) address.
+    /// Returns `None` if no active route points at `ip`, preventing UDP reflection.
+    pub fn backend_for_ip(&self, ip: Ipv6Addr) -> Option<SocketAddr> {
+        self.backends_by_ip.get(&ip).copied()
     }
 
     /// Whether `host` (already normalised) is served here.

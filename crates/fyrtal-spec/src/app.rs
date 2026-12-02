@@ -2887,6 +2887,48 @@ impl Application {
         }
         problems
     }
+
+    /// Changes that can lose data or disrupt stateful databases/volumes, requiring
+    /// human approval when requested by an AI agent token:
+    /// - removing a database
+    /// - changing a database's engine or version
+    /// - removing a service that owns a persistent volume, or removing its volume
+    pub fn destructive_changes(&self, running: &Application) -> Vec<String> {
+        let mut reasons = Vec::new();
+        for (name, old) in &running.spec.databases {
+            match self.spec.databases.get(name) {
+                None => reasons.push(format!("removes database {name:?} ({} {})", old.engine.as_str(), old.version())),
+                Some(new) => {
+                    if old.engine != new.engine {
+                        reasons.push(format!(
+                            "changes database {name:?} engine from {} to {}",
+                            old.engine.as_str(),
+                            new.engine.as_str()
+                        ));
+                    } else if old.version() != new.version() {
+                        reasons.push(format!(
+                            "changes database {name:?} version from {} to {}",
+                            old.version(),
+                            new.version()
+                        ));
+                    }
+                }
+            }
+        }
+        for (name, old) in &running.spec.services {
+            if old.volume.is_none() {
+                continue;
+            }
+            match self.spec.services.get(name) {
+                None => reasons.push(format!("removes service {name:?} and detaches its persistent volume")),
+                Some(new) if new.volume.is_none() => {
+                    reasons.push(format!("removes persistent volume from service {name:?}"));
+                }
+                _ => {}
+            }
+        }
+        reasons
+    }
 }
 
 /// `<service>-<10 hex digits>`, at most 40 characters.
@@ -3657,6 +3699,23 @@ spec:
         assert!(up.len() == 1 && up[0].contains("from 16 to 17"), "{up:?}");
         assert_eq!(unset.unsafe_database_changes(&version("16")).len(), 1, "leaving the version out means the default");
         assert_eq!(version("15").unsafe_database_changes(&version("16")).len(), 1, "going back is as unsafe");
+        assert_eq!(version("17").destructive_changes(&version("16")).len(), 1);
+    }
+
+    #[test]
+    fn destructive_changes_detects_removed_db_and_service_volume() {
+        let old = Application::parse(
+            "apiVersion: fyrtal/v1alpha1\nkind: Application\nmetadata:\n  name: app\nspec:\n  zone: fsn1\n  services:\n    web:\n      image: nginx:1\n      port: 80\n      volume:\n        mount: /data\n        size: 1Gi\n  databases:\n    main:\n      engine: postgres\n      version: \"17\"\n      storage: 5Gi\n",
+        )
+        .unwrap();
+        let new = Application::parse(
+            "apiVersion: fyrtal/v1alpha1\nkind: Application\nmetadata:\n  name: app\nspec:\n  zone: fsn1\n  services:\n    web:\n      image: nginx:2\n      port: 80\n",
+        )
+        .unwrap();
+        let reasons = new.destructive_changes(&old);
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("removes database \"main\"")));
+        assert!(reasons.iter().any(|r| r.contains("removes persistent volume from service \"web\"")));
     }
 
     #[test]

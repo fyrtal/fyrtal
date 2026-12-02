@@ -528,19 +528,14 @@ pub struct BoundListeners {
     pub inbound: Option<std::net::TcpListener>,
     pub metrics: Option<std::net::TcpListener>,
     pub public: Option<std::net::TcpListener>,
+    pub public_udp: Option<std::net::UdpSocket>,
     pub scrape: Vec<std::net::TcpListener>,
     pub upstreams: Vec<(Upstream, Vec<std::net::TcpListener>)>,
 }
 
 /// Binds every host-side and pod-netns listener for `mesh`.
 pub async fn bind_listeners(mesh: &Mesh, network: &Network, netns_path: &str, log: &Log) -> BoundListeners {
-    let mut bound = BoundListeners {
-        inbound: None,
-        metrics: None,
-        public: None,
-        scrape: Vec::new(),
-        upstreams: Vec::new(),
-    };
+    let mut bound = BoundListeners::default();
     let Some(service) = network.service_address else {
         return bound;
     };
@@ -575,6 +570,13 @@ pub async fn bind_listeners(mesh: &Mesh, network: &Network, netns_path: &str, lo
         match listen_with_retry(addr).await.and_then(|l| Ok(l.into_std()?)) {
             Ok(l) => bound.public = Some(l),
             Err(e) => note(log, "public", &format!("cannot accept public connections: {e:#}")),
+        }
+        match std::net::UdpSocket::bind(addr) {
+            Ok(u) => {
+                let _ = u.set_nonblocking(true);
+                bound.public_udp = Some(u);
+            }
+            Err(e) => note(log, "public", &format!("cannot open HTTP/3 UDP port: {e:#}")),
         }
     }
     for upstream in &mesh.uses {
@@ -664,7 +666,16 @@ pub async fn run_with_listeners(
                 http: traffic.http.clone(),
                 local_prefix,
             };
-            tasks.spawn(crate::public::serve_with_router(listener, paths.public.clone(), app, router, log.clone(), traffic.public.clone(), reload.clone()));
+            tasks.spawn(crate::public::serve_with_router_and_udp(
+                listener,
+                listeners.public_udp,
+                paths.public.clone(),
+                app,
+                router,
+                log.clone(),
+                traffic.public.clone(),
+                reload.clone(),
+            ));
         }
     }
     for (upstream, std_listeners) in listeners.upstreams {

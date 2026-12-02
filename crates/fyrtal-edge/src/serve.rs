@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 use crate::http;
@@ -158,6 +158,48 @@ pub async fn serve_tls(listener: TcpListener, routes: Routes, limits: Limits, ma
     .await;
 }
 
+/// Tracks active in-flight connections so `fyrtal-edge` can drain cleanly
+/// during zero-downtime upgrades (`SIGUSR2`) and graceful stops (`SIGTERM`).
+#[derive(Default)]
+pub struct ActiveConns {
+    count: AtomicUsize,
+    zero: Notify,
+}
+
+impl ActiveConns {
+    pub fn track(self: &Arc<Self>) -> ConnGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        ConnGuard { tracker: self.clone() }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Waits until all active connections have closed (or returns immediately if 0).
+    pub async fn wait_zero(&self) {
+        loop {
+            let notified = self.zero.notified();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub struct ConnGuard {
+    tracker: Arc<ActiveConns>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.zero.notify_waiters();
+        }
+    }
+}
+
 /// Multi-listener variant of [`serve_tls`] sharing connection/per-IP limits
 /// across `SO_REUSEPORT` workers and optionally preferring pods in `local`.
 pub async fn serve_tls_shared(
@@ -168,15 +210,54 @@ pub async fn serve_tls_shared(
     per_ip: Arc<PerIp>,
     local: Option<LocalPrefix>,
 ) {
-    while let Some((slot, client, peer)) = accept(&listener, &slots).await {
+    let (_tx, rx) = watch::channel(false);
+    serve_tls_drainable(listener, routes, limits, slots, per_ip, local, rx, Arc::new(ActiveConns::default())).await;
+}
+
+/// Drainable variant of [`serve_tls_shared`]: stops accepting and drops
+/// `listener` as soon as `shutdown` becomes `true`, while in-flight
+/// connections continue running tracked by `active`.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_tls_drainable(
+    listener: TcpListener,
+    routes: Routes,
+    limits: Limits,
+    slots: Arc<Semaphore>,
+    per_ip: Arc<PerIp>,
+    local: Option<LocalPrefix>,
+    mut shutdown: watch::Receiver<bool>,
+    active: Arc<ActiveConns>,
+) {
+    while let Some((slot, client, peer)) = accept_until(&listener, &slots, &mut shutdown).await {
         let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
             drop(client);
             drop(slot);
             continue;
         };
         let routes = routes.clone();
+        let guard = active.track();
         tokio::spawn(async move {
             pass_through(client, peer, &routes, limits, local).await;
+            drop(guard);
+            drop(ip_permit);
+            drop(slot);
+        });
+    }
+    // Drain any connections already queued in the kernel accept backlog before closing the listener.
+    for (client, peer) in drain_queued(&listener) {
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            break;
+        };
+        let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
+            drop(client);
+            drop(slot);
+            continue;
+        };
+        let routes = routes.clone();
+        let guard = active.track();
+        tokio::spawn(async move {
+            pass_through(client, peer, &routes, limits, local).await;
+            drop(guard);
             drop(ip_permit);
             drop(slot);
         });
@@ -203,32 +284,104 @@ pub async fn serve_http_shared(
     slots: Arc<Semaphore>,
     per_ip: Arc<PerIp>,
 ) {
-    while let Some((slot, client, peer)) = accept(&listener, &slots).await {
+    let (_tx, rx) = watch::channel(false);
+    serve_http_drainable(listener, routes, limits, slots, per_ip, rx, Arc::new(ActiveConns::default())).await;
+}
+
+/// Drainable variant of [`serve_http_shared`].
+pub async fn serve_http_drainable(
+    listener: TcpListener,
+    routes: Routes,
+    limits: Limits,
+    slots: Arc<Semaphore>,
+    per_ip: Arc<PerIp>,
+    mut shutdown: watch::Receiver<bool>,
+    active: Arc<ActiveConns>,
+) {
+    while let Some((slot, client, peer)) = accept_until(&listener, &slots, &mut shutdown).await {
         let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
             drop(client);
             drop(slot);
             continue;
         };
         let routes = routes.clone();
+        let guard = active.track();
         tokio::spawn(async move {
             answer_http(client, &routes, limits).await;
+            drop(guard);
+            drop(ip_permit);
+            drop(slot);
+        });
+    }
+    for (client, peer) in drain_queued(&listener) {
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            break;
+        };
+        let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
+            drop(client);
+            drop(slot);
+            continue;
+        };
+        let routes = routes.clone();
+        let guard = active.track();
+        tokio::spawn(async move {
+            answer_http(client, &routes, limits).await;
+            drop(guard);
             drop(ip_permit);
             drop(slot);
         });
     }
 }
 
-/// Waits for a free slot, then for a connection to fill it. The slot is taken
-/// first so that at the limit new connections queue in the kernel instead of
-/// being accepted and left to pile up here.
-async fn accept(listener: &TcpListener, slots: &Arc<Semaphore>) -> Option<(OwnedSemaphorePermit, TcpStream, SocketAddr)> {
-    let slot = slots.clone().acquire_owned().await.ok()?;
+/// Non-blockingly drains connections already sitting in the listener's kernel
+/// accept queue right before closing the socket, so queued clients are served
+/// instead of receiving TCP RST during zero-downtime `SO_REUSEPORT` handoff.
+fn drain_queued(listener: &TcpListener) -> Vec<(TcpStream, SocketAddr)> {
+    let mut queued = Vec::new();
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    for _ in 0..128 {
+        match listener.poll_accept(&mut cx) {
+            std::task::Poll::Ready(Ok(pair)) => queued.push(pair),
+            _ => break,
+        }
+    }
+    queued
+}
+
+/// Waits for a free slot, then for a connection to fill it, exiting immediately
+/// when `shutdown` becomes `true` so the listening socket is closed right away.
+async fn accept_until(
+    listener: &TcpListener,
+    slots: &Arc<Semaphore>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<(OwnedSemaphorePermit, TcpStream, SocketAddr)> {
+    if *shutdown.borrow() {
+        return None;
+    }
+    let slot = tokio::select! {
+        res = slots.clone().acquire_owned() => res.ok()?,
+        _ = shutdown.changed() => {
+            if *shutdown.borrow() { return None; }
+            slots.clone().acquire_owned().await.ok()?
+        }
+    };
     loop {
-        match listener.accept().await {
-            Ok((client, peer)) => return Some((slot, client, peer)),
-            Err(e) => {
-                eprintln!("fyrtal-edge: cannot accept a connection: {e}");
-                tokio::time::sleep(ACCEPT_RETRY).await;
+        if *shutdown.borrow() {
+            return None;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+            }
+            res = listener.accept() => match res {
+                Ok((client, peer)) => return Some((slot, client, peer)),
+                Err(e) => {
+                    eprintln!("fyrtal-edge: cannot accept a connection: {e}");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
             }
         }
     }
@@ -896,5 +1049,117 @@ mod tests {
         let (_client, client_addr) = open(edge, &hello).await;
         // The edge saw IPv4-mapped addresses and still describes the client as IPv4.
         assert_eq!(next(&mut seen).await.header, proxy_v2_header(client_addr, edge));
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_keeps_active_connections_alive_while_stopping_accept() {
+        // Simple echo backend that skips the PROXYv2 header + ClientHello and echoes subsequent bytes.
+        let hello = client_hello("shop.example.com");
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = backend_listener.local_addr().unwrap();
+        let hello_len = hello.len();
+        tokio::spawn(async move {
+            let (mut sock, _) = backend_listener.accept().await.unwrap();
+            let mut skip = vec![0u8; 28 + hello_len]; // 16B PROXYv2 + 12B IPv4 addrs + hello
+            sock.read_exact(&mut skip).await.unwrap();
+            let mut buf = [0u8; 64];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                sock.write_all(&buf[..n]).await.unwrap();
+            }
+        });
+
+        let listener = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let edge = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let active = Arc::new(ActiveConns::default());
+        let accept_task = tokio::spawn(serve_tls_drainable(
+            listener,
+            routes_to("shop.example.com", &[backend]),
+            Limits::default(),
+            Arc::new(Semaphore::new(16)),
+            Arc::new(PerIp::default()),
+            None,
+            shutdown_rx,
+            active.clone(),
+        ));
+
+        // Open an active connection and verify it is tracked.
+        let mut client = TcpStream::connect(edge).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        client.write_all(b"before-drain").await.unwrap();
+        let mut echo = [0u8; 12];
+        timeout(TEST_TIMEOUT, client.read_exact(&mut echo)).await.unwrap().unwrap();
+        assert_eq!(&echo, b"before-drain");
+        assert_eq!(active.count(), 1);
+
+        // Trigger shutdown: listener task exits and drops socket, while active connection stays alive!
+        shutdown_tx.send(true).unwrap();
+        timeout(TEST_TIMEOUT, accept_task).await.unwrap().unwrap();
+        assert_eq!(active.count(), 1);
+
+        // Data continues flowing on the draining connection.
+        client.write_all(b"during-drain").await.unwrap();
+        timeout(TEST_TIMEOUT, client.read_exact(&mut echo)).await.unwrap().unwrap();
+        assert_eq!(&echo, b"during-drain");
+
+        // Closing the client completes the drain immediately.
+        drop(client);
+        timeout(TEST_TIMEOUT, active.wait_zero()).await.unwrap();
+        assert_eq!(active.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn reuseport_zero_downtime_handoff_serves_new_connections_without_drop() {
+        let listener_a = bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let edge = listener_a.local_addr().unwrap();
+        let routes = routes_to("shop.example.com", &[]);
+        let (shutdown_a_tx, shutdown_a_rx) = watch::channel(false);
+        let active_a = Arc::new(ActiveConns::default());
+        let task_a = tokio::spawn(serve_http_drainable(
+            listener_a,
+            routes.clone(),
+            Limits::default(),
+            Arc::new(Semaphore::new(32)),
+            Arc::new(PerIp::default()),
+            shutdown_a_rx,
+            active_a.clone(),
+        ));
+
+        // First request served by Instance A.
+        let reply = send_and_drain(edge, b"GET /a HTTP/1.1\r\nHost: shop.example.com\r\n\r\n").await;
+        assert!(reply.starts_with(b"HTTP/1.1 308 "));
+
+        // Bring up replacement Instance B on the exact same SO_REUSEPORT address.
+        let listener_b = bind_reuseport(edge).unwrap();
+        let (shutdown_b_tx, shutdown_b_rx) = watch::channel(false);
+        let active_b = Arc::new(ActiveConns::default());
+        let task_b = tokio::spawn(serve_http_drainable(
+            listener_b,
+            routes.clone(),
+            Limits::default(),
+            Arc::new(Semaphore::new(32)),
+            Arc::new(PerIp::default()),
+            shutdown_b_rx,
+            active_b.clone(),
+        ));
+
+        // Hand off: stop Instance A from accepting while Instance B is live.
+        shutdown_a_tx.send(true).unwrap();
+        timeout(TEST_TIMEOUT, task_a).await.unwrap().unwrap();
+        timeout(TEST_TIMEOUT, active_a.wait_zero()).await.unwrap();
+
+        // Every subsequent connection succeeds on Instance B with zero refused connections.
+        for i in 0..10 {
+            let req = format!("GET /req-{i} HTTP/1.1\r\nHost: shop.example.com\r\n\r\n");
+            let reply = send_and_drain(edge, req.as_bytes()).await;
+            assert!(reply.starts_with(b"HTTP/1.1 308 "), "request {i} failed after handoff");
+        }
+
+        shutdown_b_tx.send(true).unwrap();
+        timeout(TEST_TIMEOUT, task_b).await.unwrap().unwrap();
     }
 }

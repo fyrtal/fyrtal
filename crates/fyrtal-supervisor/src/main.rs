@@ -10,6 +10,7 @@
 mod cgroup;
 mod control;
 mod forward;
+mod h3_server;
 mod image;
 mod logs;
 mod mesh;

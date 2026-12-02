@@ -21,6 +21,7 @@ pub mod hosts;
 pub mod jobs;
 pub mod leader;
 pub mod live;
+pub mod mcp;
 pub mod notify;
 pub mod outbound;
 pub mod prom;

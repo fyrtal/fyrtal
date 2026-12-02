@@ -570,6 +570,28 @@ const SCHEMA: &[&str] = &[
         updated_by            text NOT NULL DEFAULT '',
         updated_at            timestamptz NOT NULL DEFAULT now()
     )",
+    // Agent tokens (MCP): marked as an agent's, never an owner's, optionally scoped to several named projects.
+    "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS agent boolean NOT NULL DEFAULT false",
+    "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS project_ids uuid[]",
+    // Destructive spec changes requested by an AI agent wait here for a person to approve or reject them.
+    "CREATE TABLE IF NOT EXISTS pending_approvals (
+        id           uuid PRIMARY KEY,
+        org_id       uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        project_id   uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        project_name text NOT NULL,
+        based_on     int NOT NULL,
+        spec         text NOT NULL,
+        reasons      jsonb NOT NULL,
+        plan         jsonb NOT NULL,
+        requested_by text NOT NULL,
+        token_id     uuid,
+        state        text NOT NULL DEFAULT 'pending',
+        decided_by   text,
+        decided_at   timestamptz,
+        deploy_id    int,
+        created_at   timestamptz NOT NULL DEFAULT now()
+    )",
+    "CREATE INDEX IF NOT EXISTS pending_approvals_project ON pending_approvals (project_id, state, created_at DESC)",
 ];
 
 pub async fn migrate(pool: &PgPool) -> Result<()> {

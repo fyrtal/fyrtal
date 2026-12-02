@@ -42,6 +42,7 @@ struct ProxyConfig {
     inbound_fd: Option<RawFd>,
     metrics_fd: Option<RawFd>,
     public_fd: Option<RawFd>,
+    public_udp_fd: Option<RawFd>,
     scrape_fds: Vec<RawFd>,
     upstream_fds: Vec<(Upstream, Vec<RawFd>)>,
     log_max_bytes: u64,
@@ -179,6 +180,11 @@ pub async fn spawn_unprivileged(
         .iter()
         .map(|(u, ls)| (u.clone(), ls.iter().map(&mut track).collect()))
         .collect();
+    let public_udp_fd = listeners.public_udp.as_ref().map(|u| {
+        let fd = u.as_raw_fd();
+        inherited_fds.push(fd);
+        fd
+    });
 
     let traffic_file = runtime_dir.join("proxy").join("traffic.json");
     let cfg = ProxyConfig {
@@ -189,6 +195,7 @@ pub async fn spawn_unprivileged(
         inbound_fd,
         metrics_fd,
         public_fd,
+        public_udp_fd,
         scrape_fds,
         upstream_fds,
         log_max_bytes,
@@ -260,6 +267,19 @@ fn adopt_listener(fd: RawFd) -> Result<std::net::TcpListener> {
     }
 }
 
+fn adopt_udp(fd: RawFd) -> Result<std::net::UdpSocket> {
+    // SAFETY: fd was intentionally inherited from the parent supervisor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+        let sock = std::net::UdpSocket::from_raw_fd(fd);
+        sock.set_nonblocking(true)?;
+        Ok(sock)
+    }
+}
+
 /// Entry point for the unprivileged `fyrtal-supervisor proxy` subcommand.
 pub async fn run_child() -> Result<i32> {
     let mut text = String::new();
@@ -271,6 +291,7 @@ pub async fn run_child() -> Result<i32> {
         inbound: cfg.inbound_fd.map(adopt_listener).transpose()?,
         metrics: cfg.metrics_fd.map(adopt_listener).transpose()?,
         public: cfg.public_fd.map(adopt_listener).transpose()?,
+        public_udp: cfg.public_udp_fd.map(adopt_udp).transpose()?,
         scrape: cfg.scrape_fds.into_iter().map(adopt_listener).collect::<Result<Vec<_>>>()?,
         upstreams: cfg
             .upstream_fds

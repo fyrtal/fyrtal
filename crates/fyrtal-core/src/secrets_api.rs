@@ -54,7 +54,7 @@ fn refuse(secret: &str, value: &str) -> Option<String> {
 
 /// Stores values, all or none, and replaces the project's pods once if the
 /// running spec uses any of them. Returns the JSON both routes answer with.
-async fn store(state: &AppState, actor: &Actor, org: uuid::Uuid, name: &str, values: &[(String, String)]) -> ApiResult<Value> {
+pub(crate) async fn store(state: &AppState, actor: &Actor, org: uuid::Uuid, name: &str, values: &[(String, String)]) -> ApiResult<Value> {
     let problems: Vec<String> = values.iter().filter_map(|(secret, value)| refuse(secret, value)).collect();
     if !problems.is_empty() {
         return Err(ApiError::with_problems(StatusCode::UNPROCESSABLE_ENTITY, "nothing was stored", problems));

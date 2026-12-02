@@ -15,6 +15,7 @@
 
 pub mod http;
 pub mod proxy;
+pub mod quic;
 pub mod serve;
 pub mod sni;
 pub mod table;

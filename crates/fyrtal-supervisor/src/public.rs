@@ -106,9 +106,8 @@ struct Entry {
 
 type Shared = Arc<RwLock<Option<TlsAcceptor>>>;
 
-/// Builds the listener's settings: one certificate per hostname, chosen by the
-/// name the caller asks for. A caller that asks for no known name is refused.
-fn acceptor(json: &[u8]) -> Result<TlsAcceptor> {
+/// Builds the SNI certificate resolver from `public.json`.
+fn build_sni_resolver(json: &[u8]) -> Result<(Arc<rustls::crypto::CryptoProvider>, Arc<ResolvesServerCertUsingSni>)> {
     let entries: Vec<Entry> = serde_json::from_slice(json).context("reading the public certificates")?;
     if entries.is_empty() {
         bail!("no public certificate yet");
@@ -128,14 +127,33 @@ fn acceptor(json: &[u8]) -> Result<TlsAcceptor> {
             .with_context(|| format!("certificate and key for {} do not match", e.hostname))?;
         by_name.add(&e.hostname, certified)?;
     }
+    Ok((provider, Arc::new(by_name)))
+}
+
+/// Builds the listener's settings: one certificate per hostname, chosen by the
+/// name the caller asks for. A caller that asks for no known name is refused.
+fn acceptor(json: &[u8]) -> Result<TlsAcceptor> {
+    let (provider, by_name) = build_sni_resolver(json)?;
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(by_name));
+        .with_cert_resolver(by_name);
     // Offer HTTP/2 and HTTP/1.1 to public clients; the supervisor translates
     // transparently to HTTP/1.1 or h2c/gRPC on the upstream leg.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Builds the QUIC / HTTP/3 TLS 1.3 `ServerConfig` sharing the same SNI certificates.
+pub(crate) fn quic_tls_config(json: &[u8]) -> Result<Arc<ServerConfig>> {
+    let (provider, by_name) = build_sni_resolver(json)?;
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(by_name);
+    config.max_early_data_size = 0;
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    Ok(Arc::new(config))
 }
 
 type FileStamp = (SystemTime, u64, u64);
@@ -229,7 +247,8 @@ async fn read_proxy_header<R: AsyncRead + Unpin>(stream: &mut R, key: &[u8], now
     bail!("the header carries no signature of an edge")
 }
 
-type Body = BoxBody<Bytes, hyper::Error>;
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type Body = BoxBody<Bytes, BoxError>;
 
 fn answer(status: StatusCode, text: &'static str) -> Response<Body> {
     let mut response = Response::new(Full::new(Bytes::from_static(text.as_bytes())).map_err(|never| match never {}).boxed());
@@ -256,9 +275,9 @@ fn name_the_caller<B>(request: &mut Request<B>, caller: IpAddr) {
     headers.insert(HeaderName::from_static("x-forwarded-proto"), HeaderValue::from_static("https"));
 }
 
-/// Checks that the HTTP `Host` header (HTTP/1.1) or `:authority` pseudo-header (HTTP/2)
+/// Checks that the HTTP `Host` header (HTTP/1.1) or `:authority` pseudo-header (HTTP/2, HTTP/3)
 /// matches the negotiated TLS SNI hostname.
-fn host_matches_sni(request: &Request<Incoming>, sni: Option<&str>) -> bool {
+fn host_matches_sni<B>(request: &Request<B>, sni: Option<&str>) -> bool {
     let Some(sni) = sni else {
         return true;
     };
@@ -371,7 +390,7 @@ fn prepare_h2c<B>(request: &mut Request<B>, sni: Option<&str>) {
 }
 
 struct IdleHttp1 {
-    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    sender: hyper::client::conn::http1::SendRequest<Body>,
     returned_at: Instant,
 }
 
@@ -380,13 +399,13 @@ struct IdleHttp1 {
 /// Eliminates per-request TCP connect and HTTP handshake overhead for both
 /// HTTP/1.1 (keep-alive pool) and h2c (multiplexed HTTP/2 session).
 #[derive(Default)]
-struct LocalPool {
+pub(crate) struct LocalPool {
     http1: Mutex<Vec<IdleHttp1>>,
-    h2c: tokio::sync::Mutex<Option<hyper::client::conn::http2::SendRequest<Incoming>>>,
+    h2c: tokio::sync::Mutex<Option<hyper::client::conn::http2::SendRequest<Body>>>,
 }
 
 impl LocalPool {
-    fn take_http1(&self) -> Option<hyper::client::conn::http1::SendRequest<Incoming>> {
+    fn take_http1(&self) -> Option<hyper::client::conn::http1::SendRequest<Body>> {
         let mut idle = self.http1.lock().ok()?;
         while let Some(entry) = idle.pop() {
             if entry.returned_at.elapsed() <= HTTP1_IDLE_TTL && !entry.sender.is_closed() {
@@ -396,7 +415,7 @@ impl LocalPool {
         None
     }
 
-    fn put_http1(&self, sender: hyper::client::conn::http1::SendRequest<Incoming>) {
+    fn put_http1(&self, sender: hyper::client::conn::http1::SendRequest<Body>) {
         if sender.is_closed() {
             return;
         }
@@ -415,7 +434,7 @@ impl LocalPool {
         &self,
         app: SocketAddr,
         flow: &Arc<Flow>,
-    ) -> Option<hyper::client::conn::http1::SendRequest<Incoming>> {
+    ) -> Option<hyper::client::conn::http1::SendRequest<Body>> {
         // Prefer a warm keep-alive connection; check readiness before consuming the request.
         while let Some(mut sender) = self.take_http1() {
             if sender.ready().await.is_ok() && !sender.is_closed() {
@@ -436,7 +455,7 @@ impl LocalPool {
         &self,
         app: SocketAddr,
         flow: &Arc<Flow>,
-    ) -> Option<hyper::client::conn::http2::SendRequest<Incoming>> {
+    ) -> Option<hyper::client::conn::http2::SendRequest<Body>> {
         {
             let guard = self.h2c.lock().await;
             if let Some(existing) = guard.as_ref() {
@@ -477,7 +496,7 @@ impl LocalPool {
 async fn send_local(
     pool: &Arc<LocalPool>,
     app: SocketAddr,
-    mut request: Request<Incoming>,
+    mut request: Request<Body>,
     sni: Option<&str>,
     h2c: bool,
     flow: &Arc<Flow>,
@@ -495,7 +514,7 @@ async fn send_local(
                 return Ok(answer(StatusCode::BAD_GATEWAY, "The service did not answer.\n"));
             }
         };
-        return Ok(response.map(|body| body.boxed()));
+        return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
     }
 
     // WebSocket / protocol upgrades take over the connection, so bypass the keep-alive pool.
@@ -527,11 +546,11 @@ async fn send_local(
             pool_ret.put_http1(sender);
         }
     });
-    Ok(response.map(|body| body.boxed()))
+    Ok(response.map(|body| body.map_err(BoxError::from).boxed()))
 }
 
 struct IdlePeerHttp1 {
-    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    sender: hyper::client::conn::http1::SendRequest<Body>,
     tls_id: u64,
     returned_at: Instant,
 }
@@ -539,14 +558,14 @@ struct IdlePeerHttp1 {
 #[derive(Default)]
 struct PeerSlot {
     http1: Mutex<Vec<IdlePeerHttp1>>,
-    h2c: tokio::sync::Mutex<Option<(u64, hyper::client::conn::http2::SendRequest<Incoming>)>>,
+    h2c: tokio::sync::Mutex<Option<(u64, hyper::client::conn::http2::SendRequest<Body>)>>,
 }
 
 /// Reusable HTTP/1.1 keep-alive and h2c connection pool to peer service pods
 /// over the mTLS/Yamux mesh, eliminating per-request Yamux stream + hyper handshakes
 /// on cross-service path-routed hostnames.
 #[derive(Default)]
-struct PeerPool {
+pub(crate) struct PeerPool {
     slots: Mutex<HashMap<SocketAddr, Arc<PeerSlot>>>,
 }
 
@@ -559,7 +578,7 @@ impl PeerPool {
         Some(map.entry(addr).or_default().clone())
     }
 
-    fn take_http1(slot: &PeerSlot, tls_id: u64) -> Option<hyper::client::conn::http1::SendRequest<Incoming>> {
+    fn take_http1(slot: &PeerSlot, tls_id: u64) -> Option<hyper::client::conn::http1::SendRequest<Body>> {
         let mut idle = slot.http1.lock().ok()?;
         while let Some(entry) = idle.pop() {
             if entry.tls_id == tls_id && entry.returned_at.elapsed() <= HTTP1_IDLE_TTL && !entry.sender.is_closed() {
@@ -569,7 +588,7 @@ impl PeerPool {
         None
     }
 
-    fn put_http1(&self, addr: SocketAddr, tls_id: u64, sender: hyper::client::conn::http1::SendRequest<Incoming>) {
+    fn put_http1(&self, addr: SocketAddr, tls_id: u64, sender: hyper::client::conn::http1::SendRequest<Body>) {
         if sender.is_closed() {
             return;
         }
@@ -595,7 +614,7 @@ impl PeerPool {
         server_name: &ServerName<'static>,
         tunnels: &crate::mesh::Tunnels,
         flow: &Arc<Flow>,
-    ) -> Option<hyper::client::conn::http1::SendRequest<Incoming>> {
+    ) -> Option<hyper::client::conn::http1::SendRequest<Body>> {
         let slot = self.slot(addr)?;
         let tls_id = live.tls_id();
         while let Some(mut sender) = Self::take_http1(&slot, tls_id) {
@@ -621,7 +640,7 @@ impl PeerPool {
         server_name: &ServerName<'static>,
         tunnels: &crate::mesh::Tunnels,
         flow: &Arc<Flow>,
-    ) -> Option<hyper::client::conn::http2::SendRequest<Incoming>> {
+    ) -> Option<hyper::client::conn::http2::SendRequest<Body>> {
         let slot = self.slot(addr)?;
         let tls_id = live.tls_id();
         {
@@ -669,7 +688,7 @@ async fn send_peer(
     live: &Arc<crate::mesh::Live>,
     server_name: &ServerName<'static>,
     tunnels: &crate::mesh::Tunnels,
-    mut request: Request<Incoming>,
+    mut request: Request<Body>,
     sni: Option<&str>,
     h2c: bool,
     flow: &Arc<Flow>,
@@ -685,7 +704,7 @@ async fn send_peer(
                         return Ok(answer(StatusCode::BAD_GATEWAY, "The service did not answer.\n"));
                     }
                 };
-                return Ok(response.map(|body| body.boxed()));
+                return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
             }
         }
         flow.fail();
@@ -720,7 +739,7 @@ async fn send_peer(
                     pool_ret.put_http1(addr, tls_id, sender);
                 }
             });
-            return Ok(response.map(|body| body.boxed()));
+            return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
         }
     }
     flow.fail();
@@ -729,7 +748,7 @@ async fn send_peer(
 
 async fn send_over<IO>(
     io: IO,
-    mut request: Request<Incoming>,
+    mut request: Request<Body>,
     sni: Option<&str>,
     h2c: bool,
     flow: &Arc<Flow>,
@@ -758,7 +777,7 @@ where
                 return Ok(answer(StatusCode::BAD_GATEWAY, "The service did not answer.\n"));
             }
         };
-        return Ok(response.map(|body| body.boxed()));
+        return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
     }
 
     // A WebSocket and the like: once both sides agree, the connection stops being HTTP.
@@ -796,14 +815,14 @@ where
             });
         }
     }
-    Ok(response.map(|body| body.boxed()))
+    Ok(response.map(|body| body.map_err(BoxError::from).boxed()))
 }
 
 /// Passes one request to the local application or, for path-routed hostnames,
 /// to another service of the same project over mutual TLS.
 #[allow(clippy::too_many_arguments)]
-async fn forward(
-    request: Request<Incoming>,
+pub(crate) async fn forward(
+    request: Request<Body>,
     caller: IpAddr,
     sni: Option<String>,
     app: SocketAddr,
@@ -811,23 +830,28 @@ async fn forward(
     peer_pool: Arc<PeerPool>,
     router: Arc<RouterConfig>,
     flow: Arc<Flow>,
+    advertise_h3: bool,
 ) -> Result<Response<Body>, Infallible> {
     if !host_matches_sni(&request, sni.as_deref()) {
         return Ok(answer(StatusCode::MISDIRECTED_REQUEST, "Host header does not match the TLS server name.\n"));
     }
     let started = std::time::Instant::now();
     let http = router.http.clone();
-    let response = route(request, caller, sni, app, pool, peer_pool, router, flow).await;
-    if let Ok(response) = &response {
+    let mut response = route(request, caller, sni, app, pool, peer_pool, router, flow).await;
+    if let Ok(resp) = &mut response {
+        if advertise_h3 && !resp.headers().contains_key("alt-svc") {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("alt-svc"), HeaderValue::from_static("h3=\":443\"; ma=86400"));
+        }
         // Time to the answer's head: what the caller waited before anything came back.
-        http.record(response.status().as_u16(), started.elapsed());
+        http.record(resp.status().as_u16(), started.elapsed());
     }
     response
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn route(
-    mut request: Request<Incoming>,
+    mut request: Request<Body>,
     caller: IpAddr,
     sni: Option<String>,
     app: SocketAddr,
@@ -881,6 +905,7 @@ async fn serve_one(
     peer_pool: Arc<PeerPool>,
     router: Arc<RouterConfig>,
     flow: &Arc<Flow>,
+    advertise_h3: bool,
 ) -> Result<()> {
     let _ = tcp.set_nodelay(true);
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -894,8 +919,18 @@ async fn serve_one(
         .with_context(|| format!("handshake with {caller} failed"))?;
     let sni = tls.get_ref().1.server_name().map(str::to_string);
     let flow = flow.clone();
-    let service = hyper::service::service_fn(move |request| {
-        forward(request, caller, sni.clone(), app, pool.clone(), peer_pool.clone(), router.clone(), flow.clone())
+    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+        forward(
+            request.map(|b| b.map_err(BoxError::from).boxed()),
+            caller,
+            sni.clone(),
+            app,
+            pool.clone(),
+            peer_pool.clone(),
+            router.clone(),
+            flow.clone(),
+            advertise_h3,
+        )
     });
     // Auto builder accepts both HTTP/2 and HTTP/1.1 (with WebSocket upgrades).
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -915,7 +950,7 @@ async fn serve_one(
 }
 
 /// The edge's key as the agent wrote it, in hexadecimal.
-fn read_key(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_key(path: &Path) -> Option<Vec<u8>> {
     let text = std::fs::read_to_string(path).ok()?;
     let text = text.trim();
     (text.len().is_multiple_of(2) && !text.is_empty())
@@ -925,12 +960,38 @@ fn read_key(path: &Path) -> Option<Vec<u8>> {
 
 /// Accepts public connections on `listener` until the task is aborted.
 pub async fn serve(listener: TcpListener, certificates: PathBuf, app: SocketAddr, log: Log, flow: Arc<Flow>) {
-    serve_with_router(listener, certificates, app, RouterConfig::default(), log, flow, Arc::new(tokio::sync::Notify::new())).await;
+    serve_with_router_and_udp(
+        listener,
+        None,
+        certificates,
+        app,
+        RouterConfig::default(),
+        log,
+        flow,
+        Arc::new(tokio::sync::Notify::new()),
+    )
+    .await;
 }
 
-/// Accepts public connections with optional HTTP/2 h2c and cross-service path routing.
+/// Accepts public TCP connections with optional HTTP/2 h2c and cross-service path routing.
+#[allow(dead_code)]
 pub async fn serve_with_router(
     listener: TcpListener,
+    certificates: PathBuf,
+    app: SocketAddr,
+    router: RouterConfig,
+    log: Log,
+    flow: Arc<Flow>,
+    reload: Arc<tokio::sync::Notify>,
+) {
+    serve_with_router_and_udp(listener, None, certificates, app, router, log, flow, reload).await;
+}
+
+/// Accepts public TCP (HTTP/1.1 + HTTP/2) and optional UDP (QUIC + HTTP/3) connections.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_router_and_udp(
+    listener: TcpListener,
+    public_udp: Option<std::net::UdpSocket>,
     certificates: PathBuf,
     app: SocketAddr,
     router: RouterConfig,
@@ -946,8 +1007,23 @@ pub async fn serve_with_router(
     let mut key: Option<Vec<u8>> = None;
     let mut key_read: Option<tokio::time::Instant> = None;
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let advertise_h3 = public_udp.is_some();
     let mut tasks = JoinSet::new();
-    tasks.spawn(reload_loop(certificates, shared.clone(), log.clone(), reload));
+    tasks.spawn(reload_loop(certificates.clone(), shared.clone(), log.clone(), reload.clone()));
+    if let Some(udp) = public_udp {
+        tasks.spawn(crate::h3_server::serve(
+            udp,
+            certificates,
+            key_path.clone(),
+            app,
+            pool.clone(),
+            peer_pool.clone(),
+            router.clone(),
+            log.clone(),
+            flow.clone(),
+            reload,
+        ));
+    }
     loop {
         let tcp = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -987,7 +1063,7 @@ pub async fn serve_with_router(
         let peer_pool = peer_pool.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            if serve_one(tcp, acceptor, key, app, pool, peer_pool, router, &flow).await.is_err() {
+            if serve_one(tcp, acceptor, key, app, pool, peer_pool, router, &flow, advertise_h3).await.is_err() {
                 flow.fail();
             }
         });

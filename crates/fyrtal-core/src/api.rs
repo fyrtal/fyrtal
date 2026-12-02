@@ -96,6 +96,7 @@ pub fn router_with_extra(state: AppState, extra: Router<()>) -> Router {
         .merge(crate::gitops::routes())
         .merge(crate::db_ha::routes())
         .merge(crate::db_tools::routes())
+        .merge(crate::mcp::routes())
         .merge(crate::standalone_oidc::routes())
         .route("/v1/projects/{name}/revisions", get(list_revisions))
         .route("/v1/projects/{name}/revisions/{number}", get(get_revision))
@@ -182,6 +183,10 @@ impl ApiError {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -208,7 +213,8 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 pub struct Actor {
     pub token_id: Uuid,
-    /// How the audit log names whoever acts: a person's email address, or a token's name.
+    /// How the audit log names whoever acts: a person's email address, a token's name,
+    /// or `"agent <name>, created by <person>"` for an AI agent token.
     pub name: String,
     kind: String,
     pub role: String,
@@ -216,9 +222,14 @@ pub struct Actor {
     pub org_name: String,
     /// Whether the organization is the one that runs the installation.
     pub operator: bool,
-    /// The one project the token is limited to, if it is.
+    /// The one project the token is limited to, if it is a single-project token.
     pub project: Option<String>,
-    /// The person, when this is a person's session.
+    /// Named projects the token is limited to (single-project or multi-project agent token).
+    /// `None` means unrestricted across the organization.
+    pub projects: Option<Vec<String>>,
+    /// True when this token belongs to an AI agent (`fya_...`).
+    pub agent: bool,
+    /// The person, when this is a person's session (or who created the token).
     pub user_id: Option<Uuid>,
     pub session: bool,
 }
@@ -229,37 +240,71 @@ impl Actor {
     pub(crate) fn hostname_label(&self, project: &str) -> String {
         deploy::hostname_label(project, &self.org_name, self.operator)
     }
+
+    /// Whether this actor is allowed to see or act on `project`.
+    pub fn can_access_project(&self, project: &str) -> bool {
+        match &self.projects {
+            None => true,
+            Some(allowed) => allowed.iter().any(|p| p == project),
+        }
+    }
 }
 
 /// Tokens limited to one project start with this, so every other token is
 /// recognised as unlimited without a look into the database.
 pub const PROJECT_TOKEN_PREFIX: &str = "fyp_";
+/// Tokens belonging to an AI agent start with this.
+pub const AGENT_TOKEN_PREFIX: &str = "fya_";
 
-/// What a token limited to `project` may ask for: that project, and the few
-/// things that belong to no project and reveal nothing about others.
+/// What a token limited to `projects` may ask for: those projects, `/mcp`, and the
+/// few routes that belong to no project and reveal nothing about others.
 pub fn within_project(path: &str, project: &str) -> bool {
-    let own = format!("/v1/projects/{project}");
-    path == own
-        || path.strip_prefix(&own).is_some_and(|rest| rest.starts_with('/'))
-        || matches!(path, "/v1/me" | "/v1/capabilities" | "/v1/zone-names" | "/v1/import")
+    within_projects(path, &[project.to_string()])
 }
 
-/// Holds a token that is limited to one project to that project. It sits in
-/// front of every route, so a route added later is covered without anyone
+pub fn within_projects(path: &str, projects: &[String]) -> bool {
+    if matches!(path, "/mcp" | "/v1/me" | "/v1/capabilities" | "/v1/zone-names" | "/v1/import" | "/v1/projects") {
+        return true;
+    }
+    projects.iter().any(|project| {
+        let own = format!("/v1/projects/{project}");
+        path == own || path.strip_prefix(&own).is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Holds a token that is limited to specific project(s) to those projects. It sits
+/// in front of every route, so a route added later is covered without anyone
 /// remembering to check.
 async fn hold_to_project(State(state): State<AppState>, request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let limited = bearer(request.headers()).is_ok_and(|token| token.starts_with(PROJECT_TOKEN_PREFIX))
-        || session_cookie(request.headers()).is_some_and(|token| token.starts_with(PROJECT_TOKEN_PREFIX));
+    let token_str = bearer(request.headers()).ok().or_else(|| session_cookie(request.headers()));
+    let limited = token_str.is_some_and(|t| t.starts_with(PROJECT_TOKEN_PREFIX) || t.starts_with(AGENT_TOKEN_PREFIX));
     if limited {
         match authenticate(&state, request.headers()).await {
-            Ok(actor) => match &actor.project {
-                Some(project) if within_project(request.uri().path(), project) => {}
-                Some(project) => {
-                    return ApiError::new(StatusCode::FORBIDDEN, format!("this token is limited to the project {project:?}")).into_response();
+            Ok(actor) => {
+                let path = request.uri().path();
+                if let Some(allowed) = &actor.projects {
+                    if !within_projects(path, allowed) {
+                        if actor.agent {
+                            // Agent tokens limited to named projects treat anything else as if it did not exist.
+                            if let Some(rest) = path.strip_prefix("/v1/projects/") {
+                                let name = rest.split('/').next().unwrap_or("");
+                                return ApiError::new(StatusCode::NOT_FOUND, format!("no project named {name:?}")).into_response();
+                            }
+                            return ApiError::new(StatusCode::FORBIDDEN, "this agent token is limited to its named projects").into_response();
+                        }
+                        let label = actor.project.as_deref().unwrap_or("its assigned projects");
+                        return ApiError::new(StatusCode::FORBIDDEN, format!("this token is limited to the project {label:?}")).into_response();
+                    }
+                    // For non-agent single-project tokens, keep existing restriction on `/v1/projects` listing.
+                    if !actor.agent && path == "/v1/projects" {
+                        let label = actor.project.as_deref().unwrap_or("its assigned projects");
+                        return ApiError::new(StatusCode::FORBIDDEN, format!("this token is limited to the project {label:?}")).into_response();
+                    }
+                } else if !actor.agent {
+                    // Single-project token whose project was deleted.
+                    return ApiError::new(StatusCode::UNAUTHORIZED, "unknown token").into_response();
                 }
-                // Its project is gone, and the token with it.
-                None => return ApiError::new(StatusCode::UNAUTHORIZED, "unknown token").into_response(),
-            },
+            }
             Err(e) => return e.into_response(),
         }
     }
@@ -304,9 +349,12 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<Ac
     // a change of role or a removal takes effect at once. Cookies only ever
     // authenticate session tokens, never API tokens.
     let row = sqlx::query(
-        "SELECT t.id, t.kind, t.org_id, t.user_id, t.session, COALESCE(m.role, t.role) AS role,
+        "SELECT t.id, t.kind, t.org_id, t.user_id, t.session, t.agent, t.created_by,
+                COALESCE(m.role, t.role) AS role,
                 COALESCE(u.email, t.name) AS name, COALESCE(o.name, '') AS org_name, COALESCE(o.operator, false) AS operator,
-                (SELECT p.name FROM projects p WHERE p.id = t.project_id) AS project
+                (SELECT p.name FROM projects p WHERE p.id = t.project_id) AS project,
+                (SELECT array_agg(p.name ORDER BY p.name) FROM projects p WHERE p.id = ANY(t.project_ids)) AS projects,
+                (t.project_ids IS NOT NULL) AS has_project_ids
          FROM tokens t
          LEFT JOIN organizations o ON o.id = t.org_id
          LEFT JOIN users u ON u.id = t.user_id AND t.session
@@ -324,15 +372,36 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<Ac
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unknown token"))?;
+    let agent: bool = row.get("agent");
+    let raw_name: String = row.get("name");
+    let created_by: Option<String> = row.get("created_by");
+    let name = if agent {
+        match created_by.as_deref().filter(|c| !c.is_empty()) {
+            Some(creator) => format!("agent {raw_name}, created by {creator}"),
+            None => format!("agent {raw_name}"),
+        }
+    } else {
+        raw_name
+    };
+    let project: Option<String> = row.get("project");
+    let has_project_ids: bool = row.get("has_project_ids");
+    let multi_projects: Option<Vec<String>> = row.get("projects");
+    let projects = if has_project_ids {
+        Some(multi_projects.unwrap_or_default())
+    } else {
+        project.as_ref().map(|p| vec![p.clone()])
+    };
     Ok(Actor {
         token_id: row.get("id"),
-        name: row.get("name"),
+        name,
         kind: row.get("kind"),
         role: row.get("role"),
         org_id: row.get("org_id"),
         org_name: row.get("org_name"),
         operator: row.get("operator"),
-        project: row.get("project"),
+        project,
+        projects,
+        agent,
         user_id: row.get("user_id"),
         session: row.get("session"),
     })
@@ -538,22 +607,53 @@ fn plan_notes(app: &Application, placed: &deploy::Placement) -> Vec<String> {
     notes
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ApplyOptions {
+    /// When set, refuses with 409 Conflict unless the project's current revision
+    /// (checked inside the project lock) equals this value.
+    pub(crate) based_on: Option<i32>,
+    /// Set by `approve_change` when a human approves a queued destructive change.
+    pub(crate) approving_id: Option<Uuid>,
+}
+
 async fn put_spec(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(q): Query<ApplyQuery>,
     body: String,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let (actor, org) = user(&state, &headers, WRITE).await?;
-    let app = Application::parse(&body).map_err(|e| ApiError {
+    let answer = apply_spec_inner(&state, &actor, org, &name, &body, q.dry_run, ApplyOptions::default()).await?;
+    let status = if answer.get("status").and_then(Value::as_str) == Some("waiting_for_approval") {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(answer)).into_response())
+}
+
+pub(crate) async fn apply_spec_inner(
+    state: &AppState,
+    actor: &Actor,
+    org: Uuid,
+    name: &str,
+    body: &str,
+    dry_run: bool,
+    opts: ApplyOptions,
+) -> ApiResult<Value> {
+    if !actor.can_access_project(name) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, format!("no project named {name:?}")));
+    }
+    let app = Application::parse(body).map_err(|e| ApiError {
         status: StatusCode::UNPROCESSABLE_ENTITY,
         message: "the spec is not valid".to_string(),
         problems: e.0,
     })?;
+    let caps = crate::rbac::caps(state, actor).await?;
     // The environment the spec asks for, which may not be the one the project is in now:
     // moving a project into `production` needs the right to deploy there.
-    crate::rbac::allow(&actor, &crate::rbac::caps(&state, &actor).await?, &app.spec.environment, "developer")?;
+    crate::rbac::allow(actor, &caps, &app.spec.environment, "developer")?;
     if app.name() != name {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -563,10 +663,40 @@ async fn put_spec(
     let need = app.reservation();
 
     let mut tx = state.pool.begin().await?;
-    deploy::lock_project(&mut tx, org, &name).await?;
-    let project = deploy::ensure_project(&mut tx, &state, org, &name).await?;
+    deploy::lock_project(&mut tx, org, name).await?;
+    let project = deploy::ensure_project(&mut tx, state, org, name).await?;
 
-    let same_spec = deploy::current_spec(&mut tx, &project).await?.as_deref() == Some(body.as_str());
+    // Load the running spec under the project lock and fail closed if it cannot be parsed.
+    let running_text = deploy::current_spec(&mut tx, &project).await?;
+    let running: Option<Application> = match running_text.as_deref() {
+        Some(text) => Some(Application::parse(text).map_err(|e| {
+            eprintln!("fyrtal-control: running spec for project {name:?} could not be parsed: {:?}", e.0);
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "running project spec cannot be parsed")
+        })?),
+        None => None,
+    };
+
+    // Per-environment RBAC on the project's *current* environment as well, so a member
+    // capped to viewer in `production` cannot modify a production project by changing
+    // `spec.environment` to `staging` (via either MCP or REST).
+    if let Some(current) = &running {
+        crate::rbac::allow(actor, &caps, &current.spec.environment, "developer")?;
+    }
+
+    // Optimistic concurrency check inside the project lock so concurrent applies cannot race.
+    if let Some(expected) = opts.based_on {
+        if project.revision != expected {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "The spec is at revision {}, not {expected}; read it again with get_spec before applying",
+                    project.revision
+                ),
+            ));
+        }
+    }
+
+    let same_spec = running_text.as_deref() == Some(body);
     // The same spec again is a new attempt only if the last one did not get through.
     let last_ended_badly = sqlx::query("SELECT state FROM deploys WHERE project_id = $1 ORDER BY id DESC LIMIT 1")
         .bind(project.id)
@@ -574,19 +704,28 @@ async fn put_spec(
         .await?
         .is_some_and(|r| matches!(r.get::<String, _>(0).as_str(), "failed" | "cancelled"));
     if same_spec && !last_ended_badly {
-        return Ok(Json(json!({
+        return Ok(json!({
             "project": name, "revision": project.revision, "changed": false, "applied": false,
             "plan": { "create": [], "remove": [], "jobs": [], "notes": ["this is the spec that is already running"] },
-            "graph": graph(&app, state.apps_domain.as_deref(), &actor.hostname_label(&name)),
-        })));
+            "graph": graph(&app, state.apps_domain.as_deref(), &actor.hostname_label(name)),
+        }));
     }
-    // A database's data must stay usable under the new spec.
-    if let Some(running) = deploy::current_spec(&mut tx, &project).await?.and_then(|text| Application::parse(&text).ok()) {
-        let problems = app.unsafe_database_changes(&running);
+
+    // A database's data must stay usable under the new spec (hard-blocked for humans AND agents
+    // before the approval gate so an un-approvable change is never queued in pending_approvals).
+    if let Some(current) = &running {
+        let problems = app.unsafe_database_changes(current);
         if !problems.is_empty() {
             return Err(ApiError::with_problems(StatusCode::CONFLICT, "this would make a database's data unusable", problems));
         }
     }
+
+    let destructive_reasons = running
+        .as_ref()
+        .map(|current| app.destructive_changes(current))
+        .unwrap_or_default();
+    let needs_approval = actor.agent && !destructive_reasons.is_empty() && opts.approving_id.is_none();
+
     let previous_cost: f64 = sqlx::query("SELECT cpu, memory_mb, volume_mb FROM projects WHERE id = $1")
         .bind(project.id)
         .fetch_one(&mut *tx)
@@ -611,6 +750,12 @@ async fn put_spec(
         });
     }
 
+    // When an agent submits a destructive change, run planning inside a savepoint so we
+    // capture the exact validated plan without committing any revision, pods, or deploy.
+    if needs_approval && !dry_run {
+        sqlx::query("SAVEPOINT fyrtal_agent_plan").execute(&mut *tx).await?;
+    }
+
     // A new spec is numbered after the highest revision there is, not after the one
     // running: a deploy that failed went back to the revision before it, and its own
     // number stays taken.
@@ -621,7 +766,7 @@ async fn put_spec(
         sqlx::query("SELECT number FROM revisions WHERE project_id = $1 AND number > $2 AND spec = $3 ORDER BY number DESC LIMIT 1")
             .bind(project.id)
             .bind(project.revision)
-            .bind(&body)
+            .bind(body)
             .fetch_optional(&mut *tx)
             .await?
             .map(|r| r.get(0))
@@ -636,7 +781,7 @@ async fn put_spec(
         sqlx::query("INSERT INTO revisions (project_id, number, spec, created_by) VALUES ($1, $2, $3, $4)")
             .bind(project.id)
             .bind(revision)
-            .bind(&body)
+            .bind(body)
             .bind(actor.token_id)
             .execute(&mut *tx)
             .await?;
@@ -647,12 +792,12 @@ async fn put_spec(
         move_to: None,
         actor: &actor.name,
     };
-    let placed = deploy::start_deploy(&mut tx, &state, &project, &name, &app, revision, request).await?;
-    let answer = json!({
+    let placed = deploy::start_deploy(&mut tx, state, &project, name, &app, revision, request).await?;
+    let mut answer = json!({
         "project": name,
         "revision": revision,
         "changed": true,
-        "applied": !q.dry_run,
+        "applied": !dry_run && !needs_approval,
         "deploy": placed.deploy,
         "host": placed.host,
         "hosts": placed.hosts,
@@ -670,17 +815,106 @@ async fn put_spec(
             "create": placed.created, "remove": placed.removed, "jobs": placed.jobs,
             "hostnames": placed.hostnames, "notes": plan_notes(&app, &placed),
         },
-        "graph": graph(&app, state.apps_domain.as_deref(), &actor.hostname_label(&name)),
+        "graph": graph(&app, state.apps_domain.as_deref(), &actor.hostname_label(name)),
         "not_yet_applied": app.not_yet_applied(),
     });
-    if q.dry_run {
+    if dry_run {
+        if needs_approval {
+            answer["requires_human_approval"] = json!(true);
+            answer["approval_reasons"] = json!(destructive_reasons);
+        }
         // The plan was produced by planning the deploy for real inside a
         // transaction that is now abandoned, so it is exactly what applying would do.
         tx.rollback().await?;
-        return Ok(Json(answer));
+        return Ok(answer);
     }
+
+    if needs_approval {
+        sqlx::query("ROLLBACK TO SAVEPOINT fyrtal_agent_plan").execute(&mut *tx).await?;
+        sqlx::query("RELEASE SAVEPOINT fyrtal_agent_plan").execute(&mut *tx).await?;
+
+        // Deduplicate identical retries; otherwise supersede older pending approvals for this project.
+        let existing_same: Option<Uuid> = sqlx::query(
+            "SELECT id FROM pending_approvals
+             WHERE project_id = $1 AND state = 'pending' AND based_on = $2 AND spec = $3
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(project.id)
+        .bind(project.revision)
+        .bind(body)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|r| r.get(0));
+
+        let approval_id = match existing_same {
+            Some(id) => id,
+            None => {
+                sqlx::query(
+                    "UPDATE pending_approvals
+                     SET state = 'superseded', decided_by = $2, decided_at = now()
+                     WHERE project_id = $1 AND state = 'pending'",
+                )
+                .bind(project.id)
+                .bind(&actor.name)
+                .execute(&mut *tx)
+                .await?;
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO pending_approvals
+                        (id, org_id, project_id, project_name, based_on, spec, reasons, plan, requested_by, token_id)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                )
+                .bind(id)
+                .bind(org)
+                .bind(project.id)
+                .bind(name)
+                .bind(project.revision)
+                .bind(body)
+                .bind(json!(&destructive_reasons))
+                .bind(&answer)
+                .bind(&actor.name)
+                .bind(actor.token_id)
+                .execute(&mut *tx)
+                .await?;
+                db::audit(
+                    &mut tx,
+                    Some(actor.token_id),
+                    &actor.name,
+                    "approval.request",
+                    name,
+                    json!({ "approval_id": id, "based_on": project.revision, "reasons": destructive_reasons }),
+                )
+                .await?;
+                id
+            }
+        };
+        tx.commit().await?;
+        let approval_url = crate::mcp::approval_url(state, name);
+        return Ok(json!({
+            "project": name,
+            "status": "waiting_for_approval",
+            "applied": false,
+            "approval_id": approval_id,
+            "based_on": project.revision,
+            "reasons": destructive_reasons,
+            "approval_url": approval_url,
+            "message": "This change can lose data and requires a human to approve it in the console. Call wait_for_deploy to check status.",
+        }));
+    }
+
     state.hooks.may_deploy(&mut tx, org).await?;
     crate::scheduler::sync(&mut tx, project.id, &app).await?;
+    // Any older undecided agent approvals are invalidated once a new spec applies.
+    sqlx::query(
+        "UPDATE pending_approvals
+         SET state = 'superseded', decided_by = $2, decided_at = now()
+         WHERE project_id = $1 AND state = 'pending' AND ($3::uuid IS NULL OR id <> $3)",
+    )
+    .bind(project.id)
+    .bind(&actor.name)
+    .bind(opts.approving_id)
+    .execute(&mut *tx)
+    .await?;
     // Settings that reach supervisors while pods run, such as where logs go, change with the spec even when no pod does.
     db::bump_for_project(&mut tx, project.id).await?;
     db::audit(
@@ -688,18 +922,18 @@ async fn put_spec(
         Some(actor.token_id),
         &actor.name,
         "project.apply",
-        &name,
+        name,
         json!({ "revision": revision, "deploy": placed.deploy, "host": placed.host, "pods_created": placed.created.len(), "pods_removed": placed.removed.len() }),
     )
     .await?;
     tx.commit().await?;
     state.rollout.notify_one();
     state.certificates.notify_one();
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// A deploy as the API shows it.
-fn deploy_json(r: &sqlx::postgres::PgRow) -> Value {
+pub(crate) fn deploy_json(r: &sqlx::postgres::PgRow) -> Value {
     json!({
         // The project's own count of deploys.
         "id": r.get::<i32, _>("number"),
@@ -716,13 +950,13 @@ fn deploy_json(r: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
-const DEPLOYS: &str = "
+pub(crate) const DEPLOYS: &str = "
     SELECT number, revision, reason, state, phase, step, message, created_by, events,
            extract(epoch FROM started_at)::double precision AS started_at,
            extract(epoch FROM finished_at)::double precision AS finished_at
     FROM deploys WHERE project_id = $1 ORDER BY id DESC";
 
-async fn list_deploys(
+pub(crate) async fn list_deploys(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
@@ -1111,7 +1345,7 @@ async fn scale_service(
 
 /// Stops the deploy that is going on. Pods that already serve stay; what the
 /// deploy had only reserved or started is given back.
-async fn cancel_deploy(
+pub(crate) async fn cancel_deploy(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
@@ -1135,7 +1369,7 @@ async fn cancel_deploy(
     Ok(Json(json!({ "project": name, "deploy": id, "cancelled": true })))
 }
 
-async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+pub(crate) async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (actor, org) = user(&state, &headers, READ).await?;
     let caps = crate::rbac::caps(&state, &actor).await?;
     let rows = sqlx::query(
@@ -1151,13 +1385,17 @@ async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Api
     let projects: Vec<Value> = rows
         .iter()
         .filter_map(|r| {
+            let name: String = r.get("name");
+            if !actor.can_access_project(&name) {
+                return None;
+            }
             let environment = r.get::<Option<String>, _>("spec").and_then(|s| Application::parse(&s).ok()).map(|app| app.spec.environment);
             // An environment the person may not see is left out, as if its projects were not there.
             if environment.as_deref().is_some_and(|e| !crate::rbac::sees(&actor, &caps, e)) {
                 return None;
             }
             Some(json!({
-                "name": r.get::<String, _>("name"),
+                "name": name,
                 "environment": environment,
                 "revision": r.get::<i32, _>("revision"),
                 "host": r.get::<Option<String>, _>("host"),
@@ -1175,7 +1413,7 @@ async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Api
     Ok(Json(json!({ "projects": projects })))
 }
 
-async fn get_project(
+pub(crate) async fn get_project(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
@@ -1359,6 +1597,7 @@ async fn get_project(
         "s3_managed": state.s3_endpoint.is_some(),
         "jobs": jobs,
         "schedules": crate::scheduler::of_project(&state, id).await?,
+        "approvals": crate::mcp::pending_approvals_for_project(&state, id).await?,
         "not_yet_applied": not_yet_applied,
     })))
 }

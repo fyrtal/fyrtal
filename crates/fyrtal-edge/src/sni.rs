@@ -86,6 +86,16 @@ pub fn parse_sni(buf: &[u8]) -> Sni {
     SniReader::default().feed(buf)
 }
 
+/// Looks for the server name in raw TLS handshake bytes (without 5-byte TLS
+/// record headers), as carried inside QUIC Initial `CRYPTO` frames.
+pub fn parse_handshake_sni(handshake: &[u8]) -> Sni {
+    match hello_body(handshake) {
+        Body::Complete(body) => server_name(body).map_or(Sni::Missing, Sni::Name),
+        Body::Invalid => Sni::Missing,
+        Body::Partial => Sni::NeedMore,
+    }
+}
+
 /// How much of the ClientHello message the joined handshake bytes hold.
 enum Body<'a> {
     Partial,

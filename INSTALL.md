@@ -121,9 +121,9 @@ Control plane first, then the hosts one at a time.
 | Control plane | The API and console are away for a second or two. Pods and public traffic are not affected. A deploy in progress continues afterwards |
 | Agent | Nothing. Pods keep running; the new agent picks them up |
 | Supervisor | Nothing at once. Each pod keeps the supervisor it started with and gets the new one when it is next replaced, which a deploy does |
-| Edge | Public connections open at that moment are closed, and new ones are refused for about a second |
+| Edge | Zero-downtime reload (`systemctl reload fyrtal-edge` / `SIGUSR2`): the replacement binds `SO_REUSEPORT` TCP/UDP listeners, takes over `MAINPID`, and the old process drains active connections up to `--drain-timeout` (default 60s) |
 
-To move every pod onto a new supervisor, redeploy the projects or drain the host. To upgrade the edge without closing connections, take the host out of DNS first; an edge that hands its connections to its successor does not exist yet.
+To move every pod onto a new supervisor, redeploy the projects or drain the host.
 
 ## Billing
 

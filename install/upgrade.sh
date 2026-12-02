@@ -5,7 +5,8 @@
 #
 # On a host, pods keep running: the agent is restarted without its supervisors,
 # and a supervisor is replaced only when its pod is, at the next deploy. The edge
-# is restarted, which closes the public connections open at that moment.
+# performs a zero-downtime reload (SIGUSR2): the new binary binds SO_REUSEPORT
+# sockets, takes over MAINPID, and the old process drains open connections cleanly.
 source "$(dirname "$0")/common.sh"
 need_root
 
@@ -39,9 +40,36 @@ fi
 
 if has fyrtal-edge; then
   say "upgrading the edge"
+  # Check BEFORE replacing the binary whether the currently running binary
+  # supports SIGUSR2 zero-downtime reload (an older binary would exit on SIGUSR2).
+  old_pid="$(systemctl show -p MainPID --value fyrtal-edge 2>/dev/null || echo 0)"
+  can_reload=0
+  if systemctl is-active --quiet fyrtal-edge \
+    && [ "${old_pid:-0}" -gt 0 ] \
+    && grep -q '^ExecReload=' "$unit_dir/fyrtal-edge.service" 2>/dev/null \
+    && "/proc/$old_pid/exe" --help 2>&1 | grep -q -- '--stop-drain-timeout'; then
+    can_reload=1
+  fi
   install_binary fyrtal-edge
-  systemctl restart fyrtal-edge
-  wait_for "the edge did not come back" 20 systemctl is-active fyrtal-edge
+  if [ "$can_reload" = 1 ]; then
+    say "reloading the edge without dropping connections (pid $old_pid)"
+    systemctl reload fyrtal-edge
+    edge_switched() {
+      local new_pid exe
+      systemctl is-active --quiet fyrtal-edge || return 1
+      new_pid="$(systemctl show -p MainPID --value fyrtal-edge 2>/dev/null || echo 0)"
+      [ "${new_pid:-0}" -gt 0 ] && [ "$new_pid" != "$old_pid" ] || return 1
+      exe="$(readlink "/proc/$new_pid/exe" 2>/dev/null || true)"
+      case "$exe" in
+        *" (deleted)") return 1 ;;
+      esac
+      return 0
+    }
+    wait_for "the edge did not hand off to the new binary (still pid $old_pid); see: journalctl -u fyrtal-edge -n 50" 20 edge_switched
+  else
+    systemctl restart fyrtal-edge
+    wait_for "the edge did not come back" 20 systemctl is-active fyrtal-edge
+  fi
 fi
 
 say "done"

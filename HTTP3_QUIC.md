@@ -1,6 +1,6 @@
 # HTTP/3 (QUIC) Architecture & Implementation Note
 
-Status: design note / working memory (not yet implemented).
+Status: implemented (`fyrtal-edge` zero-key QUIC Initial SNI + stateless 20-byte `QUIC-LB` SCID pass-through + signed UDP envelopes; `fyrtal-supervisor` `quinn` + `h3` termination with `Alt-Svc: h3=":443"; ma=86400` and live cert/key hot-reload).
 
 This note captures how Fyrtal can support **HTTP/3 over QUIC (UDP :443)** while preserving Fyrtal's core security invariant: **`fyrtal-edge` holds zero customer TLS private keys**, and all public traffic remains encrypted end-to-end from the browser to the target pod's `fyrtal-supervisor proxy` over an untrusted public host network.
 

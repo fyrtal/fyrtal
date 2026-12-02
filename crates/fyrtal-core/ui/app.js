@@ -812,27 +812,64 @@ async function settingsView(body, tab) {
           h('td', null, i.note || h('span', { class: 'muted' }, 'anyone with the link')),
           h('td', null, i.role), h('td', null, i.created_by), h('td', { class: 'num' }, when(i.expires)),
           h('td', { class: 'right' }, act('Withdraw', () => api('DELETE', `/v1/invites/${i.id}`), true)))), '')) : null,
-      tab !== 'tokens' ? null : section('Tokens for programs',
-        h('button', { class: 'primary', onclick: () => formDialog({
-          title: 'New API token',
-          intro: 'For a program that acts on this organization: a CI pipeline, a script, an agent. Give it no more than it needs.',
-          fields: [{ key: 'name', label: 'Name', placeholder: 'github-actions' },
-            { key: 'role', label: 'Role', options: mine, value: mine.includes('developer') ? 'developer' : 'viewer' },
-            { key: 'project', label: 'Limited to', options: ['every project', ...projects.projects.map((x) => x.name)], value: 'every project',
-              hint: 'A pipeline that deploys one project needs a developer\'s token limited to it.' }],
-          submit: 'Make the token',
-          onSubmit: async (values) => {
-            const made = await api('POST', '/v1/tokens', { ...values, project: values.project === 'every project' ? null : values.project });
-            await load();
-            showOnce('API token', 'It is shown only now; Fyrtal keeps a fingerprint of it, not the token.', made.token);
-          },
-        }) }, 'New token'),
-        table(['Name', 'Role', 'Reaches', 'Made by', 'Made', ''], tokens.tokens.map((t) => h('tr', null,
+      tab !== 'tokens' ? null : section('Tokens for programs & AI agents',
+        h('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap' },
+          h('button', { class: 'primary', onclick: () => formDialog({
+            title: 'New API token',
+            intro: 'For a program that acts on this organization: a CI pipeline, a script, or an agent. Give it no more than it needs.',
+            fields: [{ key: 'name', label: 'Name', placeholder: 'github-actions' },
+              { key: 'role', label: 'Role', options: mine, value: mine.includes('developer') ? 'developer' : 'viewer' },
+              { key: 'project', label: 'Limited to', options: ['every project', ...projects.projects.map((x) => x.name)], value: 'every project',
+                hint: 'A pipeline that deploys one project needs a developer\'s token limited to it.' }],
+            submit: 'Make the token',
+            onSubmit: async (values) => {
+              const made = await api('POST', '/v1/tokens', { ...values, project: values.project === 'every project' ? null : values.project });
+              await load();
+              showOnce('API token', 'It is shown only now; Fyrtal keeps a fingerprint of it, not the token.', made.token);
+            },
+          }) }, 'New token'),
+          h('button', { onclick: () => formDialog({
+            title: 'New AI agent token (MCP)',
+            intro: 'Agent tokens (fya_...) are marked in the audit log, can never hold owner privileges, and require human approval before deleting databases or volumes.',
+            fields: [
+              { key: 'name', label: 'Agent name', placeholder: 'claude-code' },
+              { key: 'role', label: 'Role', options: mine.filter((r) => r !== 'owner'), value: mine.includes('developer') ? 'developer' : 'viewer' },
+              { key: 'projects', label: 'Allowed projects (comma-separated, empty = all)', placeholder: projects.projects.map((x) => x.name).slice(0, 2).join(', ') },
+              { key: 'expires_in_days', label: 'Expires in days (optional, 1-365)', placeholder: '30' },
+            ],
+            submit: 'Create agent token',
+            onSubmit: async (values) => {
+              const list = (values.projects || '').split(',').map((s) => s.trim()).filter(Boolean);
+              const days = values.expires_in_days ? parseInt(values.expires_in_days, 10) : null;
+              const made = await api('POST', '/v1/tokens', {
+                name: values.name,
+                role: values.role,
+                agent: true,
+                projects: list.length ? list : null,
+                expires_in_days: Number.isFinite(days) && days > 0 ? days : null,
+              });
+              await load();
+              const mcpUrl = `${window.location.origin}/mcp`;
+              showOnce(
+                'MCP Agent Token',
+                `Shown once. Connect Claude Code:\nclaude mcp add --transport http fyrtal ${mcpUrl} --header "Authorization: Bearer ${made.token}"`,
+                made.token,
+              );
+            },
+          }) }, 'New MCP agent token')),
+        h('div', { style: 'margin:10px 0 14px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg-soft,transparent)' },
+          h('div', { class: 'muted', style: 'margin-bottom:6px;font-size:12px' }, 'Connect an MCP client (Claude Code, Cursor, etc.) to this control plane:'),
+          h('pre', { style: 'margin:0;white-space:pre-wrap;font-size:12px' },
+            `claude mcp add --transport http fyrtal ${window.location.origin}/mcp \\\n  --header "Authorization: Bearer <token>"`)),
+        table(['Name', 'Type', 'Role', 'Reaches', 'Made by', 'Made', ''], tokens.tokens.map((t) => h('tr', null,
           h('td', null, h('b', null, t.name), t.this ? h('span', { class: 'muted' }, ' · in use here') : null),
-          h('td', null, t.role), h('td', null, t.project ? h('code', null, t.project) : h('span', { class: 'muted' }, 'every project')), h('td', null, t.created_by || h('span', { class: 'muted' }, 'the installation')),
+          h('td', null, t.agent ? h('span', { class: 'badge' }, 'agent') : h('span', { class: 'muted' }, 'token')),
+          h('td', null, t.role),
+          h('td', null, t.projects && t.projects.length ? t.projects.map((p) => h('code', { style: 'margin-right:4px' }, p)) : (t.project ? h('code', null, t.project) : h('span', { class: 'muted' }, 'every project'))),
+          h('td', null, t.created_by || h('span', { class: 'muted' }, 'the installation')),
           h('td', { class: 'num' }, when(t.created)),
           h('td', { class: 'right' }, act('Revoke', () => api('DELETE', `/v1/tokens/${t.id}`), true)))),
-          'No tokens. A program needs one to deploy or to read.')),
+          'No tokens. A program or AI agent needs one to deploy or to read.')),
       null);
   };
   await load();
@@ -2442,6 +2479,43 @@ async function projectView(name, tab) {
       lines.push(h('div', { class: 'row' }, badge('Showing the plan for your draft', 'accent'),
         h('button', { class: 'small', onclick: () => { view.preview = null; drawMap(); } }, 'Show what is running')));
     }
+    if (view.data.approvals && view.data.approvals.length) {
+      for (const ap of view.data.approvals) {
+        const reasons = Array.isArray(ap.reasons) ? ap.reasons.join('; ') : '';
+        lines.push(h('div', { class: 'notice warn' },
+          h('div', { class: 'row', style: 'gap:8px;align-items:center' },
+            h('span', { class: 'grow' },
+              h('b', null, 'Agent change waiting for approval: '),
+              reasons,
+              h('span', { class: 'muted' }, ` (requested by ${ap.requested_by})`)),
+            canWrite() ? h('button', {
+              class: 'small primary',
+              onclick: async () => {
+                try {
+                  await api('POST', `${base}/approvals/${ap.id}/approve`);
+                  await refresh();
+                  drawMap();
+                } catch (error) {
+                  view.draftProblem = error.message;
+                  drawBanner();
+                }
+              },
+            }, 'Approve & deploy') : null,
+            canWrite() ? h('button', {
+              class: 'small',
+              onclick: async () => {
+                try {
+                  await api('POST', `${base}/approvals/${ap.id}/reject`);
+                  await refresh();
+                  drawMap();
+                } catch (error) {
+                  view.draftProblem = error.message;
+                  drawBanner();
+                }
+              },
+            }, 'Reject') : null)));
+      }
+    }
     if (view.draftProblem) {
       lines.push(h('div', { class: 'notice warn row' }, h('span', { class: 'grow' }, view.draftProblem),
         h('button', { class: 'small quiet', onclick: () => { view.draftProblem = null; drawBanner(); } }, 'Dismiss')));
@@ -3249,7 +3323,7 @@ async function projectView(name, tab) {
 
   const healthDialog = (node) => {
     const isPg = node.engine !== 'redis';
-    const dialog = h('dialog', { class: 'dialog form wide', 'aria-label': `Health & Slow Queries · ${node.name}` });
+    const dialog = h('dialog', { class: 'dialog form large', 'aria-label': `Health & Slow Queries · ${node.name}` });
     dialog.style.maxWidth = '960px';
     const close = () => { dialog.close(); dialog.remove(); };
     const content = h('div', { class: 'stack' }, h('span', { class: 'muted' }, 'Collecting live database diagnostics…'));

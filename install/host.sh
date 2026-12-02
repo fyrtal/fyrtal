@@ -215,6 +215,9 @@ END
 if [ "$with_edge" = 1 ]; then
   # The edge runs unprivileged as fyrtal-edge, reading only /var/lib/fyrtal/edge/routes.json
   # (0640 root:fyrtal-edge) and holding only CAP_NET_BIND_SERVICE for ports 80 and 443.
+  # Type=notify + ExecReload=SIGUSR2 + KillMode=process enables zero-downtime upgrades:
+  # the replacement binds SO_REUSEPORT listeners, signals ready, takes over MAINPID,
+  # and the old process drains in-flight connections cleanly.
   cat >"$unit_dir/fyrtal-edge.service" <<END
 [Unit]
 Description=Fyrtal edge
@@ -222,9 +225,14 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Type=notify
+NotifyAccess=all
 User=fyrtal-edge
 Group=fyrtal-edge
 ExecStart=$bin_dir/fyrtal-edge --routes /var/lib/fyrtal/edge/routes.json --local-prefix $prefix
+ExecReload=/bin/kill -USR2 \$MAINPID
+KillMode=process
+TimeoutStopSec=75
 Restart=always
 RestartSec=1
 AmbientCapabilities=CAP_NET_BIND_SERVICE

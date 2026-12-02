@@ -1,6 +1,6 @@
 # Fyrtal — MCP server
 
-Status: draft, decisions as of 2026-11-26. Nothing here is built yet.
+Status: implemented (Steps 1–3: stateless HTTP `/mcp`, all 15 tools, `fyrtal://spec-reference` resource, agent tokens `fya_...` with multi-project scoping & audit attribution, human approval queue for destructive changes, and Console connection/approval UI; Step 4 OAuth sign-in remains future work).
 
 ## Purpose
 

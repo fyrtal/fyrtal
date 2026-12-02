@@ -514,6 +514,7 @@ ol.steps li.done > b::after { content: " \2713"; color: var(--ok); }
 
 table.snapshots td { padding: 5px 8px 5px 0; }
 dialog.wide { width: min(860px, 92vw); max-width: none; }
+.dialog.form.large { width: min(1280px, calc(100vw - 32px)); max-width: none; }
 
 .narrow .page-head .tabs { margin-left: 12px; }
 
