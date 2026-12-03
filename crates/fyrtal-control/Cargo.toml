@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 fyrtal-acme = { path = "../fyrtal-acme" }
 fyrtal-core = { path = "../fyrtal-core" }
+fyrtal-pki = { path = "../fyrtal-pki" }
 fyrtal-seal = { path = "../fyrtal-seal" }
 anyhow = "1"
 axum = "0.8"

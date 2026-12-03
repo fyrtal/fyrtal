@@ -15,12 +15,14 @@
 //! only when their scopes are equal. Since one CA covers all environments of a
 //! project, the scope is what keeps a preview pod away from production.
 
+pub mod tls;
+
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    KeyPair, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384,
 };
 use time::OffsetDateTime;
 use x509_parser::extensions::GeneralName;
@@ -76,10 +78,16 @@ fn name(common_name: &str) -> DistinguishedName {
     dn
 }
 
+/// Generates an internal Fyrtal signing key using ECDSA P-384 / SHA-384
+/// (192-bit classical security, aligned with CNSA SHA-384 hash floors).
+fn generate_internal_key() -> Result<KeyPair> {
+    KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).context("generating ECDSA P-384 key")
+}
+
 /// Creates a certificate authority. `label` only appears in its name, for people:
 /// `project <id>` for a project, `platform` for the control plane's own.
 pub fn create_ca(label: &str) -> Result<Ca> {
-    let key = KeyPair::generate().context("generating the CA key")?;
+    let key = generate_internal_key().context("generating the CA key")?;
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.distinguished_name = name(label);
     // Path length 0: this CA signs service certificates, never another CA.
@@ -123,7 +131,7 @@ pub struct KeyAndCsr {
 
 /// Generates a key that stays here and a signing request that can travel.
 pub fn new_key_and_csr() -> Result<KeyAndCsr> {
-    let key = KeyPair::generate().context("generating a key")?;
+    let key = generate_internal_key().context("generating a key")?;
     // The request carries no names: the signer decides the identity.
     let csr = CertificateParams::new(Vec::<String>::new())?
         .serialize_request(&key)
@@ -179,7 +187,7 @@ fn require_internal(identity: &str) -> Result<()> {
 pub fn issue_leaf(ca: &Ca, identity: &str, valid_for: Duration) -> Result<Leaf> {
     require_internal(identity)?;
     let (issuer, ca_key) = load_issuer(ca)?;
-    let key = KeyPair::generate().context("generating the key")?;
+    let key = generate_internal_key().context("generating the key")?;
     let (params, not_after) = leaf_params(vec![identity.to_string()], first_label(identity), valid_for)?;
     let cert = params.signed_by(&key, &issuer, &ca_key).context("signing the certificate")?;
     Ok(Leaf {
@@ -226,7 +234,7 @@ pub fn issue_server(ca: &Ca, names: &[String], valid_for: Duration) -> Result<Le
         bail!("a server certificate needs at least one name");
     }
     let (issuer, ca_key) = load_issuer(ca)?;
-    let key = KeyPair::generate().context("generating the key")?;
+    let key = generate_internal_key().context("generating the key")?;
     let (params, not_after) = leaf_params(names.to_vec(), &names[0], valid_for)?;
     let cert = params.signed_by(&key, &issuer, &ca_key).context("signing the certificate")?;
     Ok(Leaf {

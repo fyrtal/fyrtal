@@ -41,7 +41,7 @@ pub fn server_config(platform: &fyrtal_pki::Ca, names: &[String]) -> Result<Serv
     for ca in rustls_pemfile::certs(&mut platform.cert_pem.as_bytes()) {
         roots.add(ca?)?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = fyrtal_pki::tls::pqc_mtls_provider();
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .allow_unauthenticated()
         .build()

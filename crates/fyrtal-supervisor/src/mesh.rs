@@ -337,7 +337,7 @@ fn build_tls_offering(cert_pem: &[u8], key_pem: &[u8], ca_pem: &[u8], tunnels: b
         bail!("the CA file holds no certificate");
     }
     let roots = Arc::new(roots);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = fyrtal_pki::tls::pqc_mtls_provider();
     let tls13 = &[&rustls::version::TLS13];
 
     let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
@@ -1700,5 +1700,82 @@ mod tests {
 
         let no_local = Some(prefix64("2001:db8:9:9::1".parse().unwrap()));
         assert_eq!(order_endpoints(&endpoints, no_local, 1), vec![local_a, remote_b, local_b, remote_a]);
+    }
+
+    #[tokio::test]
+    async fn mtls_negotiates_x25519mlkem768_and_aes256_and_rejects_classical_only_client() {
+        let ca = fyrtal_pki::create_ca("pq-test").unwrap();
+        let server_leaf = fyrtal_pki::issue_leaf(&ca, API, WEEK).unwrap();
+        let client_leaf = fyrtal_pki::issue_leaf(&ca, "web.production.p1.fyrtal.internal", WEEK).unwrap();
+        let (acceptor, _) = build_tls(
+            server_leaf.cert_pem.as_bytes(),
+            server_leaf.key_pem.as_bytes(),
+            ca.cert_pem.as_bytes(),
+        )
+        .unwrap();
+        let (_, connector) = build_tls(
+            client_leaf.cert_pem.as_bytes(),
+            client_leaf.key_pem.as_bytes(),
+            ca.cert_pem.as_bytes(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Standard Fyrtal mTLS peer negotiates X25519MLKEM768 + TLS13_AES_256_GCM_SHA384.
+        let acc1 = acceptor.clone();
+        let srv1 = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acc1.accept(tcp).await.unwrap();
+            let (_, conn) = tls.get_ref();
+            let kex = conn.negotiated_key_exchange_group().unwrap().name();
+            let suite = conn.negotiated_cipher_suite().unwrap().suite();
+            (listener, kex, suite)
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let server_name = ServerName::try_from(API.to_string()).unwrap();
+        let client_tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+        assert_eq!(
+            client_tls.get_ref().1.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            client_tls.get_ref().1.negotiated_cipher_suite().unwrap().suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        drop(client_tls);
+        let (listener, srv_kex, srv_suite) = srv1.await.unwrap();
+        assert_eq!(srv_kex, rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(srv_suite, rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
+
+        // 2. A classical-only X25519 client must be refused (zero classical downgrade).
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let mut roots = RootCertStore::empty();
+        for c in rustls_pemfile::certs(&mut ca.cert_pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut client_leaf.cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut client_leaf.key_pem.as_bytes())
+            .unwrap()
+            .unwrap();
+        let classical_cfg = ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certs, key)
+            .unwrap();
+        let classical_conn = TlsConnector::from(Arc::new(classical_cfg));
+
+        let srv2 = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.is_err()
+        });
+        let tcp2 = TcpStream::connect(addr).await.unwrap();
+        assert!(classical_conn.connect(server_name, tcp2).await.is_err());
+        assert!(srv2.await.unwrap(), "server must reject classical-only KEX on internal mTLS");
     }
 }

@@ -120,6 +120,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    fyrtal_pki::tls::install_public_default_provider();
     let cli = Cli::parse();
     if cli.enroll_token.len() < 16 {
         anyhow::bail!("the enrollment token must be at least 16 characters");

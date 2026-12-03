@@ -18,7 +18,7 @@ docker run --rm \
   -e CARGO_TARGET_DIR=/target \
   -w /src \
   rust:1-alpine \
-  sh -c 'apk add --no-cache musl-dev >/dev/null \
+  sh -c 'apk add --no-cache musl-dev cmake make >/dev/null \
     && cargo build --release --locked --workspace \
     && cp /target/release/fyrtal-supervisor /target/release/fyrtal-dbtool /target/release/fyrtal-agent /target/release/fyrtal-control /target/release/fyrtal-cloud /target/release/fyrtal-edge /out/ \
     && mkdir -p /out/cli \

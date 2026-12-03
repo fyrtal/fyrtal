@@ -317,14 +317,14 @@ pub fn tools_for_actor(role: &str, is_agent: bool) -> Vec<Value> {
         ));
         tools.push(tool_def(
             "get_usage",
-            "Inspect a pod's current CPU/memory usage against its limits, traffic per connection, and recent usage samples.",
+            "Without `pod`: every active pod of the project with reserved vs used CPU/memory, percent used, and reserved monthly cost, plus totals. With `pod`: that pod's usage against its limits, traffic per connection, and recent samples.",
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "pod": { "type": "string" }
+                    "pod": { "type": "string", "description": "Optional. Omit for the whole-project summary." }
                 },
-                "required": ["project", "pod"],
+                "required": ["project"],
                 "additionalProperties": false
             }),
         ));
@@ -471,6 +471,23 @@ fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, Value> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| tool_err(format!("missing required string argument {field:?}"), None))
+}
+
+/// Parses an optional string argument: absent or `null` returns `Ok(None)`,
+/// non-string or blank/whitespace-only string returns an error.
+fn opt_str<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, Value> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(tool_err(format!("argument {field:?} must be a non-empty string when provided"), None))
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(_) => Err(tool_err(format!("argument {field:?} must be a string"), None)),
+    }
 }
 
 fn require_role(actor: &Actor, min_rank: u8, needed_label: &str) -> Result<(), Value> {
@@ -934,12 +951,13 @@ async fn tool_get_usage(state: &AppState, actor: &Actor, org: Uuid, args: &Value
         Ok(s) => s,
         Err(e) => return e,
     };
-    let pod = match req_str(args, "pod") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
     let pid = match check_project_access(state, actor, org, name, "viewer").await {
         Ok(id) => id,
+        Err(e) => return e,
+    };
+    let pod = match opt_str(args, "pod") {
+        Ok(Some(p)) => p,
+        Ok(None) => return tool_project_usage(state, name, pid).await,
         Err(e) => return e,
     };
     let row = match sqlx::query(
@@ -992,6 +1010,70 @@ async fn tool_get_usage(state: &AppState, actor: &Actor, org: Uuid, args: &Value
         "current": status.as_ref().and_then(|s| s.get("usage")).cloned().unwrap_or(Value::Null),
         "traffic": status.as_ref().and_then(|s| s.get("traffic")).cloned().unwrap_or(Value::Null),
         "recent_samples": samples,
+    }))
+}
+
+/// Every live pod of a project (including `starting` and `draining` pods during
+/// rollouts, excluding one-off jobs and unscheduled `planned` pods) with what it
+/// reserves, what it uses now, and what the reservation costs a month.
+async fn tool_project_usage(state: &AppState, name: &str, pid: Uuid) -> Value {
+    let rows = match sqlx::query(
+        "SELECT id, service, state, status, spec->'resources' AS resources
+         FROM pods
+         WHERE project_id = $1 AND state IN ('active', 'starting', 'draining') AND kind <> 'job'
+         ORDER BY service, id",
+    )
+    .bind(pid)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_err_to_tool(e.into()),
+    };
+    let pct = |used: Option<f64>, limit: Option<f64>| match (used, limit) {
+        (Some(u), Some(l)) if l > 0.0 => json!((u / l * 1000.0).round() / 10.0),
+        _ => Value::Null,
+    };
+    let (mut cpu_reserved, mut mem_reserved, mut cpu_used, mut mem_used) = (0.0, 0.0, 0.0, 0.0);
+    let pods: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let id: String = r.get("id");
+            let status = state.live.pod(&id).map(|(s, _)| s).or_else(|| r.get::<Option<Value>, _>("status"));
+            let limits = r.get::<Option<Value>, _>("resources");
+            let limit_cpu = limits.as_ref().and_then(|l| l.get("cpu")).and_then(Value::as_f64);
+            let limit_mem = limits.as_ref().and_then(|l| l.get("memory_mb")).and_then(Value::as_f64);
+            let usage = status.as_ref().and_then(|s| s.get("usage"));
+            let used_cpu = usage.and_then(|u| u.get("cpu")).and_then(Value::as_f64);
+            let used_mem = usage.and_then(|u| u.get("memory_mb")).and_then(Value::as_f64);
+            cpu_reserved += limit_cpu.unwrap_or(0.0);
+            mem_reserved += limit_mem.unwrap_or(0.0);
+            cpu_used += used_cpu.unwrap_or(0.0);
+            mem_used += used_mem.unwrap_or(0.0);
+            json!({
+                "pod": id,
+                "service": r.get::<String, _>("service"),
+                "state": r.get::<String, _>("state"),
+                "cpu": { "reserved": limit_cpu, "used": used_cpu, "used_pct": pct(used_cpu, limit_cpu) },
+                "memory_mb": {
+                    "reserved": limit_mem, "used": used_mem, "peak": usage.and_then(|u| u.get("memory_peak_mb")),
+                    "used_pct": pct(used_mem, limit_mem),
+                },
+                "cpu_throttled": usage.and_then(|u| u.get("cpu_throttled")),
+                "reserved_monthly_cost": state.prices.monthly(limit_cpu.unwrap_or(0.0), limit_mem.unwrap_or(0.0), 0.0),
+            })
+        })
+        .collect();
+    tool_ok(json!({
+        "project": name,
+        "currency": crate::cost::CURRENCY,
+        "totals": {
+            "cpu": { "reserved": cpu_reserved, "used": cpu_used, "used_pct": pct(Some(cpu_used), Some(cpu_reserved)) },
+            "memory_mb": { "reserved": mem_reserved, "used": mem_used, "used_pct": pct(Some(mem_used), Some(mem_reserved)) },
+            "reserved_monthly_cost": state.prices.monthly(cpu_reserved, mem_reserved, 0.0),
+        },
+        "pods": pods,
+        "note": "Costs cover CPU and memory reservations only; database volumes are not included.",
     }))
 }
 
@@ -1959,5 +2041,16 @@ mod tests {
         assert!(!has_newer_pending_approval(&old, Some(1000.0)));
         assert!(has_newer_pending_approval(&old, Some(995.0)));
         assert!(!has_newer_pending_approval(&[], None));
+    }
+
+    #[test]
+    fn opt_str_validates_and_trims_optional_pod() {
+        assert_eq!(opt_str(&json!({}), "pod").unwrap(), None);
+        assert_eq!(opt_str(&json!({ "pod": null }), "pod").unwrap(), None);
+        assert_eq!(opt_str(&json!({ "pod": "  web-1  " }), "pod").unwrap(), Some("web-1"));
+        assert!(opt_str(&json!({ "pod": "" }), "pod").is_err());
+        assert!(opt_str(&json!({ "pod": "   " }), "pod").is_err());
+        assert!(opt_str(&json!({ "pod": 123 }), "pod").is_err());
+        assert!(opt_str(&json!({ "pod": true }), "pod").is_err());
     }
 }

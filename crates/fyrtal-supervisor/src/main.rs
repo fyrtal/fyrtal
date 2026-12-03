@@ -142,6 +142,7 @@ pub(crate) fn worker_threads(spec: &PodSpec) -> usize {
 }
 
 fn main() -> ExitCode {
+    fyrtal_pki::tls::install_public_default_provider();
     let cli = Cli::parse();
     // The spec is read before the runtime exists, because it decides its size.
     let threads = match &cli.command {

@@ -250,6 +250,7 @@ const LOG_READERS: usize = 8;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
+    fyrtal_pki::tls::install_mtls_default_provider();
     let cli = Cli::parse();
     if !cli.control_url.starts_with("https://") {
         bail!("--control-url must be an https:// address");

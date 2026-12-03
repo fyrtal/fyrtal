@@ -28,7 +28,7 @@ docker run --rm --platform "linux/$arch" \
   -e CARGO_TARGET_DIR=/target \
   -w /src \
   rust:1-alpine \
-  sh -c "apk add --no-cache musl-dev >/dev/null \
+  sh -c "apk add --no-cache musl-dev cmake make >/dev/null \
     && cargo build --release --locked --workspace \
     && cd /target/release \
     && cp fyrtal-control fyrtal-cloud fyrtal-agent fyrtal-supervisor fyrtal-dbtool fyrtal-edge /out/ \

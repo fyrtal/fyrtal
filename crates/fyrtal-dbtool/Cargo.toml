@@ -11,5 +11,6 @@ publish.workspace = true
 anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "fs", "time"] }

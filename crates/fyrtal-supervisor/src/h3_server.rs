@@ -768,7 +768,7 @@ mod tests {
         for cert in rustls_pemfile::certs(&mut ca.cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = fyrtal_pki::tls::pqc_public_provider();
         let mut tls_client = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

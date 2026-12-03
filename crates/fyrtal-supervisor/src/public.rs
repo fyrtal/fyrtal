@@ -112,7 +112,7 @@ fn build_sni_resolver(json: &[u8]) -> Result<(Arc<rustls::crypto::CryptoProvider
     if entries.is_empty() {
         bail!("no public certificate yet");
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = fyrtal_pki::tls::pqc_public_provider();
     let mut by_name = ResolvesServerCertUsingSni::new();
     for e in &entries {
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut e.cert_pem.as_bytes())
@@ -1227,7 +1227,7 @@ mod tests {
         for cert in rustls_pemfile::certs(&mut ca.cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = fyrtal_pki::tls::pqc_public_provider();
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1507,7 +1507,7 @@ mod tests {
         for cert in rustls_pemfile::certs(&mut ca.cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = fyrtal_pki::tls::pqc_public_provider();
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

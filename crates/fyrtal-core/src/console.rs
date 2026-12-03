@@ -38,7 +38,7 @@ fn config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> {
         .context("reading the console certificate")?;
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_pem.as_bytes())?
         .ok_or_else(|| anyhow!("the console certificate has no private key"))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = fyrtal_pki::tls::pqc_public_provider();
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
         .with_no_client_auth()
