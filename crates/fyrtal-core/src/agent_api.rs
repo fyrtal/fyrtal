@@ -40,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/agent/desired", get(desired))
         .route("/v1/agent/status", post(status))
         .route("/v1/agent/pods/{id}/certificate", post(pod_certificate))
+        .route("/v1/agent/functions/{id}/certificate", post(function_certificate))
         .route("/v1/agent/requests", get(crate::requests::agent_collect))
         .route("/v1/agent/requests/{id}", post(crate::requests::agent_answer))
         .route("/v1/agent/terminals/{id}", get(crate::terminal::agent_attach))
@@ -88,6 +89,8 @@ struct RegisterBody {
     pod_prefix: String,
     #[serde(default)]
     agent_version: String,
+    #[serde(default)]
+    wasm: bool,
     /// Request to certify the key the host just generated.
     csr_pem: String,
 }
@@ -163,12 +166,12 @@ async fn register(
         }
     }
     let host: Uuid = sqlx::query(
-        "INSERT INTO hosts (id, name, zone, arch, role, labels, cpu_threads, memory_mb, volume_mb, pod_prefix, agent_version, last_seen_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+        "INSERT INTO hosts (id, name, zone, arch, role, labels, cpu_threads, memory_mb, volume_mb, pod_prefix, agent_version, wasm, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
          ON CONFLICT (name) DO UPDATE SET
             zone = EXCLUDED.zone, arch = EXCLUDED.arch, role = EXCLUDED.role, labels = EXCLUDED.labels,
             cpu_threads = EXCLUDED.cpu_threads, memory_mb = EXCLUDED.memory_mb, volume_mb = EXCLUDED.volume_mb,
-            pod_prefix = EXCLUDED.pod_prefix, agent_version = EXCLUDED.agent_version, last_seen_at = now()
+            pod_prefix = EXCLUDED.pod_prefix, agent_version = EXCLUDED.agent_version, wasm = EXCLUDED.wasm, last_seen_at = now()
          RETURNING id",
     )
     .bind(Uuid::new_v4())
@@ -182,6 +185,7 @@ async fn register(
     .bind(body.volume_mb)
     .bind(&body.pod_prefix)
     .bind(&body.agent_version)
+    .bind(body.wasm)
     .fetch_one(&mut *tx)
     .await?
     .get(0);
@@ -294,8 +298,18 @@ async fn wanted(state: &AppState, host: Uuid, generation: i64) -> ApiResult<Valu
     .bind(host)
     .fetch_all(&state.pool)
     .await?;
+    let fn_rows = sqlx::query(
+        "SELECT project_id, name, spec, derived, state FROM functions WHERE host_id = $1 AND state IN ('active', 'starting') ORDER BY id",
+    )
+    .bind(host)
+    .fetch_all(&state.pool)
+    .await?;
     let projects: Vec<Uuid> = {
-        let mut ids: Vec<Uuid> = rows.iter().map(|r| r.get("project_id")).collect();
+        let mut ids: Vec<Uuid> = rows
+            .iter()
+            .map(|r| r.get("project_id"))
+            .chain(fn_rows.iter().map(|r| r.get("project_id")))
+            .collect();
         ids.sort();
         ids.dedup();
         ids
@@ -439,6 +453,94 @@ async fn wanted(state: &AppState, host: Uuid, generation: i64) -> ApiResult<Valu
         }
         pods.push(spec);
     }
+
+    // Serverless Wasm functions running on this host's fyrtal-wasm daemon.
+    let mut functions: Vec<Value> = Vec::new();
+    let mut standby_functions: Vec<String> = Vec::new();
+    for r in &fn_rows {
+        let spec: Value = r.get("spec");
+        let project: Uuid = r.get("project_id");
+        let name: String = r.get("name");
+        let Some(id) = spec.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(slot) = opened.entry(project) {
+            slot.insert(open_secrets(state, project).await?);
+        }
+        let values = &opened[&project];
+
+        let names: Vec<&str> = spec
+            .get("secrets")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !names.is_empty() {
+            let derived: BTreeMap<String, fyrtal_spec::app::Derived> =
+                serde_json::from_value(r.get("derived")).unwrap_or_default();
+            let of_fn: serde_json::Map<String, Value> = names
+                .iter()
+                .filter_map(|s| {
+                    let value = match derived.get(*s) {
+                        Some(how) => values.derive(how),
+                        None => values.set.get(*s).cloned(),
+                    };
+                    value.map(|v| (s.to_string(), json!(v)))
+                })
+                .collect();
+            secrets.insert(id.clone(), Value::Object(of_fn));
+        }
+
+        let image = spec.get("image").and_then(Value::as_str).unwrap_or_default();
+        let server = fyrtal_spec::pod::image_registry(image);
+        if let Some((username, password)) = values.registries.get(server) {
+            registry.insert(id.clone(), json!({ "server": server, "username": username, "password": password }));
+        }
+
+        let uses = spec.get("uses").and_then(Value::as_array).cloned().unwrap_or_default();
+        let routes = spec.get("routes").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut of_fn: serde_json::Map<String, Value> = uses
+            .iter()
+            .filter_map(|u| u.get("name").and_then(Value::as_str))
+            .map(|dep| {
+                let addrs = serving.get(&(project, dep.to_string())).cloned().unwrap_or_default();
+                (dep.to_string(), json!(addrs))
+            })
+            .collect();
+        for route in &routes {
+            if let Some(target) = route.get("service").and_then(Value::as_str) {
+                of_fn.entry(target.to_string()).or_insert_with(|| {
+                    let addrs = serving.get(&(project, target.to_string())).cloned().unwrap_or_default();
+                    json!(addrs)
+                });
+            }
+        }
+        endpoints.insert(id.clone(), Value::Object(of_fn));
+
+        let identity = spec.get("identity").and_then(Value::as_str).unwrap_or_default();
+        if !identity.is_empty() {
+            let of_project = callers.get(&project);
+            let allowed: Vec<&String> = match of_project {
+                Some(c) => c.of.get(identity).into_iter().flatten().collect(),
+                None => Vec::new(),
+            };
+            access.insert(id.clone(), json!({ "callers": allowed }));
+        }
+
+        if spec.get("public") == Some(&json!(true)) {
+            let key = (project, name.clone());
+            if !certificates.contains_key(&key) {
+                certificates.insert(key.clone(), crate::public::certificates(state, project, &name).await?);
+            }
+            if !certificates[&key].is_empty() {
+                public.insert(id.clone(), json!(certificates[&key]));
+            }
+        }
+        if r.get::<String, _>("state") == "starting" {
+            standby_functions.push(id);
+        }
+        functions.push(spec);
+    }
+
     let volumes: Vec<Value> = sqlx::query(
         "SELECT id, size_mb, uid, gid, restore_id, restore_snapshot_ms FROM volumes WHERE host_id = $1 AND state = 'attached' ORDER BY id",
     )
@@ -464,6 +566,8 @@ async fn wanted(state: &AppState, host: Uuid, generation: i64) -> ApiResult<Valu
         "generation": generation,
         "changed": true,
         "pods": pods,
+        "functions": functions,
+        "standby_functions": standby_functions,
         "endpoints": endpoints,
         "access": access,
         "scrape": scrape,
@@ -487,12 +591,24 @@ pub(crate) async fn serving(
     port: u16,
 ) -> ApiResult<BTreeMap<(Uuid, String), Vec<String>>> {
     let rows = sqlx::query(&format!(
-        "SELECT p.project_id, p.service, p.service_address,
-                (COALESCE(p.status->>'health', '') = 'healthy'
-                 AND COALESCE(h.last_seen_at > now() - make_interval(secs => $2), false)) AS healthy
-         FROM pods p JOIN hosts h ON h.id = p.host_id
-         WHERE p.state = 'active' AND p.kind <> 'job' AND p.service_address IS NOT NULL AND {condition}
-         ORDER BY p.id"
+        "SELECT project_id, service, service_address, healthy FROM (
+             SELECT p.project_id, p.service, p.service_address,
+                    (COALESCE(p.status->>'health', '') = 'healthy'
+                     AND COALESCE(h.last_seen_at > now() - make_interval(secs => $2), false)) AS healthy,
+                    p.id AS sort_id
+             FROM pods p JOIN hosts h ON h.id = p.host_id
+             WHERE p.state = 'active' AND p.kind <> 'job' AND p.service_address IS NOT NULL AND {condition}
+             UNION ALL
+             SELECT p.project_id, p.name AS service, p.service_address,
+                    -- A degraded function is loaded and serving; what it reports is a problem
+                    -- with one of its certificates.
+                    (COALESCE(p.status->>'health', 'healthy') IN ('healthy', 'degraded')
+                     AND COALESCE(h.last_seen_at > now() - make_interval(secs => $2), false)) AS healthy,
+                    p.id AS sort_id
+             FROM functions p JOIN hosts h ON h.id = p.host_id
+             WHERE p.state = 'active' AND p.service_address IS NOT NULL AND {condition}
+         ) s
+         ORDER BY s.sort_id"
     ))
     .bind(projects)
     .bind(db::HOST_SEEN_WITHIN_SECS as f64)
@@ -576,6 +692,16 @@ async fn callers_of(state: &AppState, projects: &[Uuid]) -> ApiResult<BTreeMap<U
     for r in &rows {
         let mesh: Value = r.get("mesh");
         add_callers(all.entry(r.get("project_id")).or_default(), &mesh);
+    }
+    let fn_rows = sqlx::query(
+        "SELECT project_id, spec FROM functions WHERE project_id = ANY($1) AND state <> 'replaced'",
+    )
+    .bind(projects)
+    .fetch_all(&state.pool)
+    .await?;
+    for r in &fn_rows {
+        let spec: Value = r.get("spec");
+        add_callers(all.entry(r.get("project_id")).or_default(), &spec);
     }
     Ok(all)
 }
@@ -749,7 +875,11 @@ struct StatusBody {
     #[serde(default)]
     pods: Vec<Value>,
     #[serde(default)]
+    functions: Vec<Value>,
+    #[serde(default)]
     volumes: Vec<Value>,
+    #[serde(default)]
+    wasm: Option<bool>,
 }
 
 async fn status(
@@ -761,12 +891,14 @@ async fn status(
     sqlx::query(
         "UPDATE hosts SET last_seen_at = now(), agent_version = $2,
                 applied_generation = COALESCE($3, applied_generation),
-                applied_edge = COALESCE($4, applied_edge) WHERE id = $1",
+                applied_edge = COALESCE($4, applied_edge),
+                wasm = COALESCE($5, wasm) WHERE id = $1",
     )
     .bind(host)
     .bind(&body.agent_version)
     .bind(body.generation)
     .bind(body.edge_generation)
+    .bind(body.wasm)
     .execute(&state.pool)
     .await?;
     // Most reports only repeat what is known with new usage numbers; those stay
@@ -961,6 +1093,23 @@ async fn status(
         tx.commit().await?;
         crate::notify::wake();
     }
+    // Record serverless function statuses reported by fyrtal-wasm on this host.
+    if !body.functions.is_empty() {
+        let updated = sqlx::query(
+            "WITH incoming AS (
+                 SELECT value->>'id' AS id, value AS status FROM jsonb_array_elements($1::jsonb)
+             )
+             UPDATE functions f SET status = i.status, status_at = now()
+             FROM incoming i WHERE f.id = i.id AND f.host_id = $2",
+        )
+        .bind(Value::Array(body.functions.clone()))
+        .bind(host)
+        .execute(&state.pool)
+        .await?
+        .rows_affected();
+        recorded += updated;
+    }
+
     Ok(Json(json!({ "recorded": recorded })))
 }
 
@@ -1043,6 +1192,54 @@ async fn pod_certificate(
         .pointer("/mesh/identity")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "this pod has no identity"))?;
+    let project: Uuid = row.get("project");
+    let (Some(ca_cert), Some(ca_key)) = (row.get::<Option<String>, _>("ca_cert"), row.get::<Option<String>, _>("ca_key"))
+    else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "this project has no certificate authority"));
+    };
+    let key_pem = state
+        .master
+        .open(&ca_key, &ca_context(project))
+        .map_err(|e| internal("cannot open a project CA key", e))?;
+    let ca = fyrtal_pki::Ca {
+        cert_pem: ca_cert,
+        key_pem: String::from_utf8(key_pem).map_err(|e| internal("a project CA key is not text", e.into()))?,
+    };
+    let signed = fyrtal_pki::sign_csr(&ca, identity, &body.csr_pem, CERTIFICATE_VALID_FOR)
+        .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("signing request refused: {e}")))?;
+    Ok(Json(json!({
+        "identity": identity,
+        "cert_pem": signed.cert_pem,
+        "ca_pem": ca.cert_pem,
+        "not_after": signed.not_after,
+    })))
+}
+
+/// Certifies a key the host generated for one of its serverless Wasm functions, under that function's identity.
+async fn function_certificate(
+    State(state): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Path(func): Path<String>,
+    Json(body): Json<CsrBody>,
+) -> ApiResult<Json<Value>> {
+    let host = host(&state, &peer).await?;
+    let row = sqlx::query(
+        "SELECT f.spec, pr.id AS project, pr.ca_cert, pr.ca_key
+         FROM functions f JOIN projects pr ON pr.id = f.project_id
+         WHERE f.id = $1 AND f.host_id = $2",
+    )
+    .bind(&func)
+    .bind(host)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "this host runs no such function"))?;
+
+    let spec: Value = row.get("spec");
+    let identity = spec
+        .get("identity")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "this function has no identity"))?;
     let project: Uuid = row.get("project");
     let (Some(ca_cert), Some(ca_key)) = (row.get::<Option<String>, _>("ca_cert"), row.get::<Option<String>, _>("ca_key"))
     else {

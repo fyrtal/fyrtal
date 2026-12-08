@@ -344,7 +344,12 @@ function shell(active, content, flush) {
         // The installation itself, for those who run it: one menu, apart from what
         // everyone has, so an operator's own organization is not mixed up with all of them.
         isOperator() ? installationMenu(active) : null),
-      h('div', { class: 'who' }, userMenu(active))),
+      h('div', { class: 'who' },
+        h('button', {
+          class: 'kbd-trigger', type: 'button', title: 'Command palette (⌘K / Ctrl+K)',
+          onclick: () => openCommandPalette(),
+        }, 'Jump…', h('kbd', null, '⌘K')),
+        userMenu(active))),
     session.me.email_confirmed === false ? confirmBar() : null,
     session.me.delete_after ? leavingBar() : null,
     h('main', { class: flush ? 'page flush' : 'page' }, content));
@@ -2171,6 +2176,10 @@ function podsOf(data, name) {
   return (data.pods || []).filter((p) => p.service === name);
 }
 
+function functionsOf(data, name) {
+  return (data.functions || []).filter((f) => f.name === name);
+}
+
 // The state of a public hostname is the state of its certificate.
 function ingressState(data, node) {
   const known = (data.hostnames || []).find((x) => x.hostname === node.name);
@@ -2189,6 +2198,23 @@ function nodeState(data, node) {
     const label = node.external ? '3rd-party S3' : (node.public ? 'managed S3 · public' : 'managed S3');
     if (!known) return { cls: '', text: `${label} · not deployed yet` };
     return { cls: known.state === 'attached' ? 'ok' : 'warn', text: `${label} · ${known.bucket}` };
+  }
+  if (node.kind === 'function') {
+    const fns = functionsOf(data, node.name);
+    const now = Date.now() / 1000;
+    const due = (data.schedules || []).find((x) => x.job === node.name);
+    if (!fns.length) {
+      return { cls: '', text: node.schedule ? `scale-to-zero · ${node.schedule}` : 'scale-to-zero · not deployed' };
+    }
+    const bad = fns.some((f) => f.phase === 'failed' || f.health === 'unhealthy');
+    const warn = fns.some((f) => f.health === 'degraded');
+    const reqs = fns.reduce((acc, f) => acc + (Number(f.requests_total) || 0), 0);
+    const errs = fns.reduce((acc, f) => acc + (Number(f.errors_total) || 0), 0);
+    let text = reqs > 0
+      ? `${reqs} ${reqs === 1 ? 'req' : 'reqs'}${errs ? ` · ${errs} err` : ''}`
+      : 'idle · €0/mo';
+    if (due) text += ` · next ${dueIn(due.next_at - now)}`;
+    return { cls: bad ? 'bad' : warn ? 'warn' : 'ok', text };
   }
   if (node.kind === 'job') {
     const run = (data.jobs || []).find((j) => j.job === node.name);
@@ -2284,11 +2310,19 @@ async function projectView(name, tab) {
 
   const drawHead = () => {
     const d = view.data;
+    const doc = view.doctor;
+    const docCls = !doc ? '' : doc.score >= 85 ? 'ok' : doc.score >= 65 ? 'warn' : 'bad';
     replace(head,
       h('h1', null, name),
-      h('div', { class: 'tabs' }, tabButton('map', 'Map'), tabButton('deploys', 'Deploys'),
-        tabButton('gitops', 'GitOps'), tabButton('volumes', 'Volumes'), tabButton('secrets', 'Secrets'), tabButton('settings', 'Settings')),
+      h('div', { class: 'tabs' }, tabButton('map', 'Map'), tabButton('doctor', 'Doctor'),
+        tabButton('deploys', 'Deploys'), tabButton('gitops', 'GitOps'), tabButton('volumes', 'Volumes'),
+        tabButton('secrets', 'Secrets'), tabButton('settings', 'Settings')),
       d ? h('div', { class: 'facts' },
+        doc ? h('button', {
+          class: `doctor-pill ${docCls}`,
+          title: 'Open Fyrtal Doctor diagnostics',
+          onclick: () => { location.hash = `#/projects/${encodeURIComponent(name)}/doctor`; },
+        }, `Doctor ${doc.score} · ${doc.grade}`) : null,
         h('span', null, 'revision ', h('b', { class: 'num' }, d.revision)),
         h('span', null, 'host ', h('b', null, d.hosts && d.hosts.length > 1 ? `${d.hosts.length} hosts` : (d.host || '—'))),
         h('span', null, h('b', { class: 'num' }, `${vcpu(d.reserved.cpu)} vCPU · ${d.reserved.memory_mb} MB`)),
@@ -2299,12 +2333,16 @@ async function projectView(name, tab) {
 
   const refresh = async () => {
     view.data = await api('GET', base);
+    activeProjectContext = { name, nodes: (view.data.graph && view.data.graph.nodes) || [] };
     drawHead();
   };
 
   try {
     await refresh();
     view.saved = (await api('GET', `${base}/layout`)).positions || {};
+    if (view.data && view.data.revision > 0) {
+      api('GET', `${base}/doctor`).then((r) => { view.doctor = r; drawHead(); }).catch(() => {});
+    }
   } catch (error) {
     replace(body, h('div', { class: 'page' }, failure(error)));
     return;
@@ -2316,6 +2354,7 @@ async function projectView(name, tab) {
     drawHead();
     costDialog(name, view.data.cost);
   }
+  if (tab === 'doctor') return doctorTab(view, base, body, name);
   if (tab === 'deploys') return deploysTab(view, base, body, refresh);
   if (tab === 'gitops') return gitopsTab(view, base, body, refresh);
   if (tab === 'volumes') return volumesTab(view, body, refresh);
@@ -2419,11 +2458,12 @@ async function projectView(name, tab) {
       const at = view.positions[node.name];
       const kind = node.kind === 'ingress' ? (node.routes ? 'path router' : 'public hostname')
         : node.kind === 'bucket' ? 's3 bucket'
+        : node.kind === 'function' ? (node.public ? 'function · public' : node.schedule ? 'function · cron' : 'function · wasm')
         : node.public ? `${node.kind} · public` : node.kind;
       // A hostname is longer than a name: it is set smaller and cut where the box ends.
       const label = node.kind === 'ingress' && node.name.length > 27 ? `${node.name.slice(0, 26)}…` : node.name;
       const el = s('g', {
-        class: `node ${node.kind === 'ingress' ? 'ingress' : node.kind === 'bucket' ? 'bucket' : ''} ${draft ? 'draft' : state.cls} ${view.selected === node.name ? 'selected' : ''}`,
+        class: `node ${node.kind === 'ingress' ? 'ingress' : node.kind === 'bucket' ? 'bucket' : node.kind === 'function' ? 'function' : ''} ${draft ? 'draft' : state.cls} ${view.selected === node.name ? 'selected' : ''}`,
         transform: `translate(${at.x},${at.y})`, tabindex: '0', role: 'button', 'data-name': node.name,
         'aria-label': `${node.kind} ${node.name}, ${state.text}`,
       },
@@ -3654,6 +3694,18 @@ async function projectView(name, tab) {
       return { address: endpoint, variables, isDatabase: false, isBucket: true, isBackup: false };
     }
     const targetDb = g.nodes.find((n) => n.name === edge.to && n.kind === 'database');
+    if (edge.wit) {
+      const engine = (targetDb && targetDb.engine) || 'postgres';
+      const iface = `fyrtal:data/${engine}@0.1.0`;
+      return {
+        address: iface,
+        variables: [[`WIT binding`, `"${edge.to}" (over project mTLS)`]],
+        isDatabase: true,
+        isBucket: false,
+        isBackup: false,
+        isWit: true,
+      };
+    }
     const isDatabase = Boolean(targetDb);
     const address = `localhost:${edge.port}`;
     const variables = [[`${prefix}_ADDR`, address]];
@@ -3820,6 +3872,19 @@ async function projectView(name, tab) {
         }, 'Remove this connection')) : null,
       ];
     }
+    if (c.isWit) {
+      return [
+        h('dl', { class: 'kv' },
+          h('dt', null, 'From'), h('dd', null, h('b', null, from)),
+          h('dt', null, 'Database'), h('dd', null, h('b', null, to)),
+          h('dt', null, 'Interface'), h('dd', null, h('code', null, c.address))),
+        h('p', { class: 'muted' }, `${from} queries ${to} directly through the host WIT binding over project mTLS (:7443). Database credentials stay inside fyrtal-wasm and are never exposed to guest memory.`),
+        canWrite() ? h('div', null, h('button', {
+          class: 'small danger',
+          onclick: () => { if (editDraft((text) => SpecEdit.removeUse(text, from, to))) { view.edge = null; drawSide(); } },
+        }, 'Remove this connection')) : null,
+      ];
+    }
     return [
       h('dl', { class: 'kv' },
         h('dt', null, 'From'), h('dd', null, h('b', null, from)),
@@ -3844,6 +3909,13 @@ async function projectView(name, tab) {
 
   // The pods of a resource that can be looked into, and the one chosen among them.
   const podChoice = (node) => {
+    if (node.kind === 'function') {
+      const fns = functionsOf(view.data, node.name);
+      const targets = fns.map((f) => f.id);
+      if (view.logsPod === '__all__' && targets.length > 1) return { pods: [], runs: [], targets };
+      if (!view.logsPod || !targets.includes(view.logsPod)) view.logsPod = targets.length ? targets[0] : null;
+      return { pods: [], runs: [], targets };
+    }
     const pods = node.kind === 'database'
       ? [
           ...podsOf(view.data, node.name),
@@ -3883,12 +3955,92 @@ async function projectView(name, tab) {
     ];
   };
 
+  const functionPanel = (node) => {
+    const fns = functionsOf(view.data, node.name);
+    const hostnames = (view.data.hostnames || []).filter((x) => x.service === node.name);
+    const inDraft = Boolean(SpecEdit.resourceRange(editor.area.value, node.name));
+    const isRunningResource = Boolean(view.data.graph && view.data.graph.nodes.some((n) => n.name === node.name));
+    const outgoing = graph().edges.filter((e) => e.from === node.name);
+    const incoming = graph().edges.filter((e) => e.to === node.name && !e.public);
+    const due = (view.data.schedules || []).find((x) => x.job === node.name);
+    const fact = (label, value) => (value === null || value === undefined ? null : [h('dt', null, label), h('dd', null, value)]);
+    const invokeBox = h('div', { class: 'stack tight' });
+    return [
+      h('dl', { class: 'kv' },
+        fact('Kind', 'serverless function (WASI 0.2 / Wasmtime)'),
+        fact('Image', node.image ? h('code', null, node.image) : null),
+        fact('Idle cost', '€0.00 / month (scale-to-zero)'),
+        fact('Limits', `${node.max_memory || '32Mi'} RAM · ${node.timeout_ms || 5000} ms timeout · ${node.max_concurrency || 64} concurrency`),
+        fact('Egress', (node.egress && node.egress.length) ? h('span', { class: 'mono' }, node.egress.join(', ')) : 'none (deny-by-default)'),
+        fact('Schedule', node.schedule ? h('span', null, h('code', null, node.schedule), ' (UTC)') : null),
+        fact('Next', due ? `${when(due.next_at)} · ${dueIn(due.next_at - Date.now() / 1000)}` : null)),
+      h('div', { class: 'row wrap' },
+        inDraft ? h('button', { class: 'small', onclick: () => showInSpec(node.name) }, 'Show in the spec') : null,
+        canWrite() && isRunningResource && fns.length ? h('button', {
+          class: 'small primary',
+          onclick: async (event) => {
+            event.target.disabled = true;
+            replace(invokeBox, h('div', { class: 'notice' }, 'Invoking function…'));
+            try {
+              const res = await api('POST', `${base}/functions/${encodeURIComponent(node.name)}/invoke`, {
+                method: 'POST', path: node.schedule ? '/.fyrtal/cron' : '/',
+              });
+              const cls = res.ok ? 'notice' : 'notice warn';
+              const summary = res.error
+                ? `Failed (${res.duration_ms ?? 0} ms): ${res.error}`
+                : `HTTP ${res.status} in ${res.duration_ms ?? 0} ms`;
+              replace(invokeBox, h('div', { class: cls },
+                h('div', null, h('b', null, summary)),
+                res.body ? h('pre', { class: 'mono', style: 'margin:6px 0 0;white-space:pre-wrap;max-height:140px;overflow:auto' }, res.body) : null));
+              await refresh();
+              drawMap();
+            } catch (error) {
+              replace(invokeBox, h('div', { class: 'notice warn' }, error.message));
+            }
+            event.target.disabled = false;
+          },
+        }, 'Invoke now') : null,
+        canWrite() && inDraft ? h('button', { class: 'small danger', onclick: () => removeDialog(node) }, 'Remove') : null),
+      invokeBox,
+      fns.length ? [
+        h('h3', null, 'Instances'),
+        h('table', null,
+          h('thead', null, h('tr', null, h('th', null, 'Host'), h('th', null, 'State'), h('th', { class: 'right' }, 'Reqs'), h('th', { class: 'right' }, 'Err'))),
+          h('tbody', null, fns.map((f) => h('tr', null,
+            h('td', null, h('b', null, f.host), h('div', { class: 'mono muted' }, f.digest ? f.digest.slice(0, 12) : f.id)),
+            h('td', null, badge(f.health || f.phase || 'ready', f.health === 'unhealthy' || f.phase === 'failed' ? 'bad' : f.health === 'degraded' ? 'warn' : 'ok')),
+            h('td', { class: 'num right' }, String(f.requests_total ?? 0)),
+            h('td', { class: 'num right muted' }, String((Number(f.errors_total) || 0) + (Number(f.timeouts_total) || 0) + (Number(f.oom_total) || 0))))))),
+        ...fns.filter((f) => f.error).map((f) => h('div', { class: 'notice warn' }, `${f.host}: ${f.error}`)),
+      ] : h('p', { class: 'muted' }, 'Not deployed yet. Apply the plan to load this function into fyrtal-wasm.'),
+      hostnames.length ? [h('h3', null, 'Public hostnames'),
+        h('table', null, h('tbody', null, hostnames.map((x) => h('tr', null,
+          h('td', null, h('a', { href: `https://${x.hostname}`, target: '_blank', rel: 'noreferrer' }, x.hostname)),
+          h('td', null, x.certificate === 'issued'
+            ? badge(x.issuer === 'own' ? 'own certificate' : 'certificate issued', x.issuer === 'own' ? 'warn' : 'ok')
+            : badge(x.certificate === 'failed' ? 'no certificate' : 'waiting for a certificate', x.certificate === 'failed' ? 'bad' : 'warn')),
+          h('td', { class: 'num right muted' }, x.not_after ? `until ${new Date(x.not_after * 1000).toLocaleDateString()}` : '')))))] : null,
+      outgoing.length ? [h('h3', null, 'Connections'),
+        h('table', null,
+          h('thead', null, h('tr', null, h('th', null, 'To'), h('th', null, 'Via'), h('th', null, 'Binding'))),
+          h('tbody', null, outgoing.map((edge) => {
+            const c = connection(edge);
+            return h('tr', { class: 'link', onclick: () => { view.edge = edge; view.selected = null; drawMap(); drawSide(); } },
+              h('td', null, h('b', null, edge.to)),
+              h('td', null, h('code', null, c.address)),
+              h('td', null, h('code', null, c.variables[0][0])));
+          })))] : null,
+      incoming.length ? h('p', { class: 'muted' }, `Called over project mTLS by ${incoming.map((e) => e.from).join(', ')}.`) : null,
+    ];
+  };
+
   const nodePanel = () => {
     if (view.edge) return edgePanel();
     const node = graph().nodes.find((n) => n.name === view.selected);
     if (!node) return [h('p', { class: 'muted' }, 'Select a resource or a connection on the map.')];
     if (node.kind === 'ingress') return ingressPanel(node);
     if (node.kind === 'bucket') return bucketPanel(node);
+    if (node.kind === 'function') return functionPanel(node);
     const { pods, runs } = podChoice(node);
     const volume = (view.data.volumes || []).find((v) => v.database === node.name);
     const hostnames = (view.data.hostnames || []).filter((x) => x.service === node.name);
@@ -4168,6 +4320,19 @@ async function projectView(name, tab) {
     }
   };
 
+  if (pendingMapAction && pendingMapAction.project === name) {
+    const act = pendingMapAction;
+    pendingMapAction = null;
+    if (act.edits && act.edits.length) {
+      view.side = 'spec';
+      editDraft((text) => act.edits.reduce((t, e) => SpecEdit.setField(t, e.resource, e.field, e.value), text));
+    }
+    if (act.select && !act.edits) {
+      view.selected = act.select;
+      view.side = 'node';
+    }
+  }
+
   drawMap();
   drawSide();
 
@@ -4238,6 +4403,8 @@ function costDialog(name, cost) {
       : h('p', { class: 'muted' }, 'Nothing is reserved yet.'),
     (cost.jobs || []).length ? h('p', { class: 'muted' },
       `Jobs (${cost.jobs.join(', ')}) reserve nothing while they are not running.`) : null,
+    (cost.functions || []).length ? h('p', { class: 'muted' },
+      `Functions (${cost.functions.join(', ')}) scale to zero and reserve nothing (€0.00/mo idle).`) : null,
     cost.prices ? h('p', { class: 'muted' },
       `You pay for what the spec reserves, not for what is used: €${p.cpu} per vCPU, €${p.memory_gb} per GB of memory and €${p.volume_gb} per GB of volume, per month. Snapshots are included.`) : null,
     cost.proposed ? h('div', { class: 'notice warn' }, 'These prices are a proposal and not final. Nothing is charged yet.') : null);
@@ -5165,5 +5332,191 @@ async function auditView(body) {
         h('td', null, entry.target),
         h('td', { class: 'muted mono' }, Object.entries(entry.detail || {}).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join('  '))))))));
 }
+
+// Shared UI state for Doctor one-click fixes and Cmd+K resource jumping.
+let pendingMapAction = null;
+let activeProjectContext = null;
+
+// ---------- Fyrtal Doctor tab ----------
+
+async function doctorTab(view, base, body, projectName) {
+  const wrap = h('div', { class: 'page narrow' });
+  replace(body, wrap);
+  let filter = 'all';
+
+  const load = async () => {
+    let report;
+    try { report = await api('GET', `${base}/doctor`); } catch (error) { return replace(wrap, failure(error)); }
+    view.doctor = report;
+    const ringClass = report.score >= 85 ? 'score-ring' : report.score >= 65 ? 'score-ring warn' : 'score-ring bad';
+    const findings = report.findings || [];
+
+    const draw = () => {
+      const visible = filter === 'all' ? findings : findings.filter((f) => f.severity === filter);
+      const pill = (key, label) => h('button', {
+        class: `small ${filter === key ? 'primary' : ''}`,
+        onclick: () => { filter = key; draw(); },
+      }, label);
+
+      replace(wrap,
+        h('div', { class: 'card doctor-hero' },
+          h('div', { class: ringClass },
+            h('span', { class: 'score-num num' }, report.score),
+            h('span', { class: 'score-grade' }, `Grade ${report.grade}`)),
+          h('div', { class: 'grow' },
+            h('h2', null, `Fyrtal Doctor — ${report.project}`),
+            h('p', { class: 'muted' },
+              `${report.summary.critical} critical · ${report.summary.warning} warning · ${report.summary.info} info`,
+              report.summary.total_monthly_savings > 0
+                ? ` · Potential savings: ${money(report.summary.total_monthly_savings)}/month`
+                : ' · No unused capacity detected')),
+          h('button', { class: 'small', onclick: load }, 'Re-run')),
+        h('div', { class: 'filter-pills' },
+          pill('all', `All (${findings.length})`),
+          pill('critical', `Critical (${report.summary.critical})`),
+          pill('warning', `Warning (${report.summary.warning})`),
+          pill('info', `Info (${report.summary.info})`)),
+        visible.length
+          ? h('div', { class: 'stack' }, visible.map((f) => h('div', { class: `card finding-card ${f.severity}` },
+              h('div', { class: 'row' },
+                badge(f.severity, f.severity === 'critical' ? 'bad' : f.severity === 'warning' ? 'warn' : 'accent'),
+                badge(f.category.replace('_', ' ')),
+                f.resource ? h('code', null, f.resource) : null,
+                f.estimated_monthly_savings ? h('span', { class: 'grow right num muted' }, `~${money(f.estimated_monthly_savings)}/mo`) : null),
+              h('b', null, f.title),
+              h('p', { class: 'muted' }, f.detail),
+              h('p', { class: 'finding-rem' }, 'Remediation: ', f.remediation),
+              (f.fix || f.resource) ? h('div', { class: 'finding-actions' },
+                f.fix ? h('button', {
+                  class: 'small primary',
+                  onclick: () => {
+                    pendingMapAction = { project: projectName, edits: f.fix.edits, select: f.resource || null };
+                    location.hash = `#/projects/${encodeURIComponent(projectName)}/map`;
+                  },
+                }, `${f.fix.label} →`) : null,
+                f.resource ? h('button', {
+                  class: 'small',
+                  onclick: () => {
+                    pendingMapAction = { project: projectName, select: f.resource };
+                    location.hash = `#/projects/${encodeURIComponent(projectName)}/map`;
+                  },
+                }, 'Inspect on Map') : null) : null)))
+          : h('div', { class: 'card empty' }, findings.length === 0
+            ? 'All reliability, security, backup, and right-sizing checks passed.'
+            : 'No findings match this filter.'));
+    };
+    draw();
+  };
+  await load();
+}
+
+// ---------- Global Cmd+K / Ctrl+K Command Palette ----------
+
+async function openCommandPalette() {
+  if (!session.me) return;
+  const existing = document.querySelector('dialog.palette');
+  if (existing) { existing.close(); return; }
+
+  const items = [
+    { label: 'Projects', meta: 'Workspace', run: () => { location.hash = '#/projects'; } },
+    { label: 'New project', meta: 'Action', run: () => { location.hash = '#/projects/new'; } },
+    { label: 'Organization & Settings', meta: 'Account', run: () => { location.hash = '#/organization'; } },
+    { label: 'API tokens', meta: 'Access', run: () => { location.hash = '#/organization/tokens'; } },
+  ];
+  if (isOperator()) {
+    items.push(
+      { label: 'Operator: Zones', meta: 'Installation', run: () => { location.hash = '#/zones'; } },
+      { label: 'Operator: Hosts', meta: 'Installation', run: () => { location.hash = '#/hosts'; } },
+    );
+  }
+  const matchProject = location.hash.match(/^#\/projects\/([^/]+)/);
+  if (matchProject && matchProject[1] !== 'new') {
+    const cur = decodeURIComponent(matchProject[1]);
+    for (const [tabKey, tabLabel] of [
+      ['map', 'Map'], ['doctor', 'Fyrtal Doctor'], ['deploys', 'Deploys'],
+      ['gitops', 'GitOps'], ['volumes', 'Volumes'], ['secrets', 'Secrets'],
+      ['cost', 'Cost breakdown'], ['settings', 'Settings'],
+    ]) {
+      items.push({
+        label: `${cur} → ${tabLabel}`,
+        meta: 'Current project',
+        run: () => { location.hash = `#/projects/${encodeURIComponent(cur)}/${tabKey}`; },
+      });
+    }
+    if (activeProjectContext && activeProjectContext.name === cur) {
+      for (const n of activeProjectContext.nodes) {
+        items.push({
+          label: `${n.name}`,
+          meta: `${n.kind} · ${cur}`,
+          run: () => {
+            pendingMapAction = { project: cur, select: n.name };
+            const target = `#/projects/${encodeURIComponent(cur)}/map`;
+            if (location.hash === target) render();
+            else location.hash = target;
+          },
+        });
+      }
+    }
+  }
+
+  // Load projects in the background for instant jump.
+  try {
+    const res = await api('GET', '/v1/projects');
+    for (const p of (res.projects || [])) {
+      items.push({
+        label: p.name,
+        meta: `Project · rev ${p.revision}`,
+        run: () => { location.hash = `#/projects/${encodeURIComponent(p.name)}`; },
+      });
+    }
+  } catch { /* ignore if offline */ }
+
+  let selected = 0;
+  let filtered = items;
+  const input = h('input', { class: 'palette-input', type: 'text', placeholder: 'Jump to project, resource, Doctor, or action…' });
+  const list = h('div', { class: 'palette-list' });
+  const dialog = h('dialog', { class: 'palette' },
+    input,
+    list,
+    h('div', { class: 'palette-foot' },
+      h('span', null, '↑↓ navigate · Enter open · Esc close'),
+      h('span', null, 'Fyrtal Command Palette')));
+
+  const close = () => { dialog.close(); dialog.remove(); };
+  dialog.addEventListener('click', (ev) => { if (ev.target === dialog) close(); });
+
+  const renderList = () => {
+    const q = input.value.trim().toLowerCase();
+    filtered = q ? items.filter((it) => `${it.label} ${it.meta}`.toLowerCase().includes(q)) : items;
+    if (selected >= filtered.length) selected = Math.max(0, filtered.length - 1);
+    replace(list, filtered.length
+      ? filtered.slice(0, 14).map((it, idx) => h('button', {
+          class: `palette-item ${idx === selected ? 'selected' : ''}`,
+          type: 'button',
+          onclick: () => { close(); it.run(); },
+        }, h('span', null, it.label), h('span', { class: 'palette-meta' }, it.meta)))
+      : h('div', { class: 'palette-item' }, h('span', { class: 'palette-meta' }, 'No matching destinations')));
+  };
+
+  input.addEventListener('input', () => { selected = 0; renderList(); });
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowDown') { ev.preventDefault(); selected = Math.min(Math.max(0, filtered.length - 1), selected + 1); renderList(); }
+    else if (ev.key === 'ArrowUp') { ev.preventDefault(); selected = Math.max(0, selected - 1); renderList(); }
+    else if (ev.key === 'Enter' && filtered[selected]) { ev.preventDefault(); const pick = filtered[selected]; close(); pick.run(); }
+    else if (ev.key === 'Escape') { close(); }
+  });
+
+  document.body.append(dialog);
+  dialog.showModal();
+  renderList();
+  input.focus();
+}
+
+window.addEventListener('keydown', (ev) => {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault();
+    openCommandPalette();
+  }
+});
 
 render();

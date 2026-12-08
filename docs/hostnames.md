@@ -38,7 +38,7 @@ The certificate can only be issued once DNS points here, so for a short time aft
 
 ## What a hostname gets you
 
-- **HTTPS on port 443,** with a certificate that is renewed by itself. Port 80 answers only to redirect to HTTPS.
+- **HTTPS on port 443 (HTTP/1.1, HTTP/2, and HTTP/3),** with post-quantum-first TLS (`X25519MLKEM768` / `SECP256R1MLKEM768` with automatic classical fallback) and a certificate that is renewed by itself. Port 80 answers only to redirect to HTTPS.
 - **WebSockets** work.
 - **Requests are spread** over the service's healthy pods.
 - **The visitor's address** is passed to your application in the usual forwarding headers.

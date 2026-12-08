@@ -1,0 +1,39 @@
+[package]
+name = "fyrtal-wasm"
+description = "Scale-to-zero WASI 0.2 / Spin WebAssembly function host daemon for Fyrtal"
+version.workspace = true
+license = "AGPL-3.0-only"
+repository = "https://github.com/fyrtal/fyrtal"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fyrtal-pki = { path = "../fyrtal-pki" }
+fyrtal-spec = { path = "../fyrtal-spec" }
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+md-5 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "io-util", "time", "sync", "net", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+wasmtime = { version = "29", default-features = false, features = ["async", "component-model", "cranelift", "runtime", "std"] }
+wasmtime-wasi = "29"
+wasmtime-wasi-http = "29"
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"
+wat = "1"

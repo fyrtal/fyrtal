@@ -4,7 +4,7 @@ Status: draft, decisions as of 2026-11-25.
 
 ## Three rules
 
-1. **Every connection is mutual TLS.** There is no trusted network. The only exception is the public listener, which is ordinary TLS because browsers have no client certificate.
+1. **Every connection is post-quantum mutual TLS.** There is no trusted network. All internal channels (pod-to-pod mesh and agent-to-control-plane) enforce TLS 1.3 with post-quantum key exchange (`X25519MLKEM768` / `ML-KEM-1024`, zero classical-only fallback) and 256-bit ciphers (`AES-256-GCM-SHA384` and `CHACHA20-POLY1305`). The only exception is the public listener, which is ordinary TLS — post-quantum-first (`X25519MLKEM768` / `SECP256R1MLKEM768`) with classical fallback — because browsers have no client certificate.
 2. **Every project has its own CA.** A certificate from another project fails chain validation, so cross-project isolation is cryptographic and needs no access rules.
 3. **Services and pods, without the overhead.** No Kubernetes, no overlay network, no cluster IPs, no network policies, no service mesh sidecars.
 
@@ -20,7 +20,8 @@ Two placement rules follow from these:
 | **Control plane** | its own machine, separate from the hosts | API and UI, spec store and revisions, scheduler, task queue, project CAs, secrets, ACME, failure handling |
 | **Agent** | every host | pulls tasks, starts and stops pods through supervisors, manages volumes and snapshots, reports state |
 | **Supervisor** | one per pod, on the host side | creates the pod's network namespace, starts the container, terminates TLS in both directions, captures logs, runs health checks |
-| **Edge** | every host for now, on public IPv4 and IPv6 addresses | routes TLS connections to pods by SNI without decrypting them; answers certificate challenges on port 80 |
+| **Wasm runtime (`fyrtal-wasm`)** | one per compute host with `--wasm` | pulls and AOT-compiles WASI 0.2 / Spin OCI components, runs scale-to-zero HTTP functions per request under memory/epoch/concurrency caps, terminates public TLS (`:8443`) and per-project mTLS (`:7443`), enforces deny-by-default egress and Postgres/Redis WIT bindings |
+| **Edge** | every host for now, on public IPv4 and IPv6 addresses | routes TLS connections to pods and functions by SNI without decrypting them; answers certificate challenges on port 80 |
 
 Everything is written in Rust. The control plane stores its state in PostgreSQL.
 
@@ -36,6 +37,7 @@ The supervisor sits outside the pod, on the host side of its network interface. 
 | **Project** | isolation unit; owns a CA, an encryption key, and all resources below |
 | **Environment** | `production`, `preview-…`; part of every service identity |
 | **Service** | a group of identical pods with a rollout strategy |
+| **Function** | a scale-to-zero WASI 0.2 / Spin WebAssembly HTTP workload triggered by HTTPS, project mTLS, cron, or manual invoke; reserves zero CPU/memory while idle |
 | **Pod** | one running instance; the model holds a `containers` list, the MVP allows exactly one |
 | **Job** | a pod that runs to completion: one-off, before a deploy, or on a schedule |
 | **Volume** | local disk attached to a pod; pins the pod to its host |
@@ -154,6 +156,7 @@ The agent installs the rules before it starts any pod and refuses to run without
 - **The application never sees a certificate.** Certificates are files on the host, read by the supervisor; they are not mounted into the pod.
 - **Issuing.** The agent asks the control plane for a certificate for each pod it runs, and again every day. The control plane issues only for pods placed on the asking host.
 - **Lifetime.** Certificates last 7 days and are renewed daily. This bounds how long a host keeps working if the control plane is unreachable.
+- **Post-quantum transport and P-384 PKI.** All TLS in Fyrtal is backed by `aws-lc-rs`. Internal mTLS connections (supervisor-to-supervisor tunnels, scrape ports, and agent-to-control-plane channels) enforce a strict post-quantum-only TLS 1.3 profile: `X25519MLKEM768` (preferred) and `ML-KEM-1024` key exchange with no classical-only fallback, and 256-bit symmetric ciphers only (`TLS13_AES_256_GCM_SHA384`, `TLS13_CHACHA20_POLY1305_SHA256`), protecting against harvest-now-decrypt-later collection. Internal CAs and short-lived leaf certificates use ECDSA P-384 / SHA-384 keys rotated daily (public ACME CSRs stay P-256 for public CA compatibility).
 
 ## People and organizations
 
@@ -262,7 +265,7 @@ Nothing. Every query for a project carries the organization. Beyond that:
 
 ## Public traffic
 
-There is no TLS-to-TLS hop. The edge reads the server name from the first packet of a connection and forwards the raw bytes to the pod. The supervisor terminates public TLS with a public certificate and no client-certificate requirement, and passes the requests on to the application as plain HTTP/1.1.
+There is no TLS-to-TLS hop. The edge reads the server name from the first packet of a connection (reassembling fragmented post-quantum QUIC Initial `ClientHello` datagrams when needed) and forwards the raw bytes to the pod. The supervisor terminates public TLS (HTTP/1.1, HTTP/2, and HTTP/3 over QUIC) with a public certificate and no client-certificate requirement — offering post-quantum hybrid key exchange first (`X25519MLKEM768`, `SECP256R1MLKEM768`) with automatic classical fallback (`X25519`, `P-256`, `P-384`) and 256-bit-first cipher preference — and passes the requests on to the application as plain HTTP/1.1 or h2c.
 
 - **The edge never sees plaintext and holds no certificates.** It is a separate program on every host, with no TLS library linked in.
 - **The edge routes by a table the agent writes.** The control plane sends every host the same table: each public hostname with the addresses of the pods that serve it. Only healthy pods that are in use are listed.
@@ -279,7 +282,7 @@ There is no TLS-to-TLS hop. The edge reads the server name from the first packet
 - `fyrtal.dev` should be submitted to the Public Suffix List. This makes browsers isolate cookies between customers' subdomains, and it lifts the Let's Encrypt limit of about 50 new certificates per week that otherwise applies to the whole domain.
 - **The console uses the same mechanism.** Given a hostname, the control plane serves the console and the API over HTTPS with a certificate obtained the same way, and answers on port 80 only with challenge answers and a redirect.
 
-Accepted limits: no path-based routing, no caching, no WAF, balancing per connection rather than per request, no HTTP/3 for now. The application does not learn the client's address: the supervisor forwards a plain byte stream and adds no header.
+Accepted limits: no caching, no WAF, balancing per connection rather than per request.
 
 ## Runtime
 
@@ -302,6 +305,41 @@ Not yet: a user namespace per pod (root in a container is still the host's root,
 
 Images are only pulled, from ghcr and other registries. Fyrtal does not build images. Registry credentials belong to a project; see Deploys, Images.
 
+### Serverless Wasm runtime (`fyrtal-wasm`)
+
+Containers reserve CPU and memory even when idle. For event-driven endpoints, webhooks, lightweight APIs, and scheduled tasks that should cost nothing at rest and start in under a millisecond, Fyrtal runs a separate unprivileged daemon (`fyrtal-wasm`) on compute hosts enabled with `--wasm`.
+
+```yaml
+spec:
+  functions:
+    webhooks:
+      image: ghcr.io/acme/webhooks:1.2
+      host: hooks.example.com
+      uses: [api, main, cache]
+      egress:
+        - "https://api.stripe.com"
+      schedule: "*/15 * * * *"
+      maxMemory: 64Mi
+      timeoutMs: 5000
+      maxConcurrency: 64
+```
+
+- **One shared daemon, zero changes to the edge.** All functions on a compute host share a single `fyrtal-wasm` process bound to the reserved IPv6 address `<pod-prefix>::f000:1`. Because it listens on the same ports as a pod supervisor, `fyrtal-edge` routes public hostnames to functions by SNI without knowing whether the target is a container or WebAssembly:
+  - **`:8443` (public TLS)** verifies Fyrtal's signed PROXY v2 header from the edge, selects the hostname's public certificate by SNI, and dispatches the HTTP request to the matching function.
+  - **`:7443` (project mTLS)** peeks the TLS `ClientHello` SNI to choose the target function's project CA and leaf certificate, completes mutual TLS, and checks the peer SAN against the function's caller allowlist before invoking it.
+  - **`<runtime_dir>/control.sock` (mode `0660`)** accepts newline-delimited JSON `invoke` requests from `fyrtal-agent` for control-plane cron schedules (`POST /.fyrtal/cron`) and manual `POST /v1/projects/{name}/functions/{func}/invoke` calls.
+- **WASI 0.2 and Fermyon Spin OCI compatibility.** `fyrtal-wasm` embeds Wasmtime's component model (`wasi:http/proxy`) and pulls standard OCI Wasm and Spin registry artifacts (with per-project registry credentials). Downloaded components are precompiled ahead-of-time into `<state_dir>/cache/aot/<sha256>.cwasm` so invocations instantiate directly from native machine code.
+- **Per-request isolation and hard caps.** Each invocation runs inside a fresh Wasmtime `Store` that is dropped when the response finishes:
+  - **Memory (`maxMemory`, `4Mi..=256Mi`, default `32Mi`)** enforced via `StoreLimits`.
+  - **CPU / wall time (`timeoutMs`, `100..=30000 ms`, default `5000 ms`)** enforced via epoch interruption driven by a dedicated OS thread ticking every `10 ms`, so tight guest loops cannot starve Tokio workers or bypass timeouts.
+  - **Concurrency (`maxConcurrency`, `1..=1024`, default `64`)** bounded per function per host by a non-blocking semaphore (returning `429` when saturated).
+- **Deny-by-default outbound policy.** Guests have no raw sockets and no implicit internet access:
+  - **`uses:` HTTP services and functions** are intercepted in `wasi:http/outgoing-handler` and dialled over project mTLS (`:7443`) using the function's own project certificate (generated locally by `fyrtal-agent` and signed via `/v1/agent/functions/{id}/certificate`).
+  - **External HTTP (`egress:`)** requires exact `scheme://host[:port]` origins (no wildcards). Before connecting, resolved IP addresses are filtered against SSRF ranges (loopback, RFC 1918, link-local/metadata `169.254.0.0/16`, CGNAT, IPv6 ULA/link-local, and IPv4-mapped IPv6).
+  - **Direct database WIT bindings (`fyrtal:data@0.1.0`).** When a function lists a project database (or its `-read` replica or `-pooler`) in `uses:`, `fyrtal-wasm` exposes `fyrtal:data/postgres` (native PostgreSQL v3.0 wire protocol with SCRAM-SHA-256, MD5, Cleartext, and parameterized Extended Query) and `fyrtal:data/redis` (native RESP2) over project mTLS. Guests pass only the logical binding name (such as `"main"` or `"cache"`); derived database passwords stay strictly in host memory and are never injected into `wasi:cli/environment`.
+- **Handoff, logs, and hardening.** `fyrtal-agent` writes `<runtime_dir>/desired.json` atomically (mode `0640` on tmpfs) with specs, secrets, endpoints, allowlists, and certificates, and reads per-function health and invocation counters from `<runtime_dir>/status.json`. `fyrtal-wasm` runs unprivileged as `fyrtal-wasm` under strict systemd sandboxing (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateDevices`, `ProtectHome`), and captures guest stdout/stderr into rotating JSONL files (`<state_dir>/logs/<fn-id>.jsonl`) tailed on demand through the same log pipeline as pods.
+- **Zero idle reservation.** Functions live in their own `functions` table (avoiding the per-pod `service_address` unique index), reserve `0 vCPU` / `0 MiB` against host capacity and organization quotas, and are excluded from Cargo `default-members` so building the core binaries stays fast unless `-p fyrtal-wasm` or `--workspace` is requested.
+
 ## Zones and hosts
 
 A **zone** is a set of hosts in one location, close enough that copying snapshots between them is fast. Every host belongs to exactly one zone. A project lives in one zone, which the spec names with `spec.zone`.
@@ -320,6 +358,7 @@ Each host is registered in the control plane with:
 | hardware model, threads, memory, volume space | capacity accounting |
 | state | `active`, `cordoned` (no new placements), `draining` (cordoned, and its projects without volumes are being moved away), `down` (not built) |
 | agent version | detecting hosts that lag behind |
+| wasm | `true` when `fyrtal-wasm` is enabled and running on the host |
 | labels | free-form, for future placement rules |
 
 The agent reports the measured values; the control plane keeps the declared ones and flags a mismatch.
@@ -406,8 +445,8 @@ Object storage is the exception to "one machine": it is a separate shared servic
 
 ### The channel between agent and control plane
 
-- **A platform CA**, separate from every project CA, certifies hosts and the control plane's listener for agents. Its key is sealed with the master key.
-- **Two listeners.** People and tools use one API; agents use another, on its own port, which is always TLS. No agent route exists on the user API.
+- **A platform CA**, separate from every project CA, certifies hosts and the control plane's listener for agents (ECDSA P-384 / SHA-384). Its key is sealed with the master key.
+- **Two listeners.** People and tools use one API (post-quantum-first TLS with classical fallback); agents use another, on its own port, which enforces the same strict post-quantum-only mTLS profile (`X25519MLKEM768` / `ML-KEM-1024`, 256-bit TLS 1.3 ciphers, no classical key-exchange fallback). No agent route exists on the user API.
 - **A host is its certificate.** The identity is `<host id>.hosts.fyrtal.internal`. There are no agent tokens. A certificate from a project CA is not accepted here, so a service can never pose as a host.
 - **Registration is the one call without a certificate.** The host shows the enrollment secret, which is checked before the request is even parsed, and receives its first certificate.
 - **The agent trusts only the platform CA** it was installed with, not the system's certificate store.
@@ -437,7 +476,8 @@ The order is fixed:
 1. **Databases.** A database owns its volume, so its old pod stops before the new one starts. This is the only step that interrupts anything.
 2. **Jobs** marked `run: beforeDeploy`, one after another. A job that fails, or runs longer than its `timeoutSeconds`, ends the deploy while the old version is still serving.
 3. **Services**, each after the services it uses. The new pods start next to the old ones and receive no traffic. Once all of them are healthy, callers' address lists and the edges' routes switch to them in one step.
-4. **Cleanup.** The old pods are stopped once every host has confirmed the new address lists and five seconds have passed for connections that were just being opened. Each then gets its normal stop grace period.
+4. **Functions.** Planned serverless Wasm functions first become `starting`: their hosts' `fyrtal-wasm` pulls, compiles and checks them (a `wasi:http/proxy` whose imports the host provides) without routing anything to them. Once every host reports them loaded, they are activated and superseded revisions of the same function name are dropped in one step, so `fyrtal-wasm` swaps its routing table atomically while callers and edges are bumped. A function that cannot be loaded, or is not loaded within the rollout timeout, fails the deploy and leaves what was serving in place.
+5. **Cleanup.** The old pods are stopped once every host has confirmed the new address lists and five seconds have passed for connections that were just being opened. Each then gets its normal stop grace period. Any functions removed from the spec are deleted and hosts are notified.
 
 A pod has one of four states: `planned` (reserved, not sent to its host), `starting` (on the host, used by nobody), `active` (in address lists) and `draining` (running, in no address list).
 
@@ -461,7 +501,7 @@ A job is a pod that runs once. Each run is a new pod, and its outcome is kept af
 - **A deploy is not interrupted.** A job that comes due during one runs right after it.
 - **Time lost is not made up for.** After the control plane was away for an hour, a job due every five minutes runs once, not twelve times.
 
-The clock is the control plane's: a scheduled job starts within about ten seconds of its minute, plus the time its pod takes to start. A job that is taken out of the spec stops being due when that spec is applied.
+The clock is the control plane's: a scheduled job starts within about ten seconds of its minute, plus the time its pod takes to start. A job that is taken out of the spec stops being due when that spec is applied. Serverless functions with `schedule:` share the same `job_schedules` table so multi-host functions still fire exactly once per tick, invoking one active host via `fyrtal-agent` → `fyrtal-wasm` `control.sock` (`POST /.fyrtal/cron`).
 
 ### Images
 
@@ -668,8 +708,6 @@ What this does not do:
 
 ## Not in this design yet
 
-- Object storage (S3-compatible)
-- HTTP functions with scale to zero; functions in the MVP are jobs
 - Preview environments and database branches
 - AWS import
 - Paying by card, tax on invoices, traffic accounting (see `BILLING.md`)

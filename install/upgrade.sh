@@ -72,4 +72,11 @@ if has fyrtal-edge; then
   fi
 fi
 
+if has fyrtal-wasm; then
+  say "upgrading the Wasm function runtime"
+  install_binary fyrtal-wasm
+  systemctl restart fyrtal-wasm
+  wait_for "the Wasm function runtime did not come back" 20 systemctl is-active fyrtal-wasm
+fi
+
 say "done"

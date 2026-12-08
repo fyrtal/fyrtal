@@ -47,6 +47,11 @@ pub async fn sync(tx: &mut Transaction<'_, Postgres>, project: Uuid, app: &Appli
             wanted.push((fyrtal_spec::app::backup_job_name(db_name), backup.schedule().to_string()));
         }
     }
+    for (fn_name, func) in &app.spec.functions {
+        if let Some(sched) = &func.schedule {
+            wanted.push((fn_name.clone(), sched.clone()));
+        }
+    }
     let names: Vec<&str> = wanted.iter().map(|(name, _)| name.as_str()).collect();
     sqlx::query("DELETE FROM job_schedules WHERE project_id = $1 AND NOT (job = ANY($2))")
         .bind(project)
@@ -149,6 +154,53 @@ async fn start_due(state: &AppState, project_id: Uuid, job: &str, org: Uuid, nam
         tx.commit().await?;
         return Ok(());
     };
+    // Scheduled serverless Wasm function: pick one active host, commit next_at, then invoke via control.sock.
+    if app.spec.functions.contains_key(job) {
+        let target = sqlx::query(
+            "SELECT id, host_id FROM functions
+             WHERE project_id = $1 AND name = $2 AND state = 'active'
+             ORDER BY id LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(job)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if let Some(row) = target {
+            let fn_id: String = row.get("id");
+            let fn_host: Uuid = row.get("host_id");
+            let state = state.clone();
+            let target_label = format!("{name}/{job}");
+            tokio::spawn(async move {
+                let question = json!({
+                    "kind": "invoke_function",
+                    "function": fn_id,
+                    "method": "POST",
+                    "path": "/.fyrtal/cron",
+                    "headers": {
+                        "x-fyrtal-trigger": "cron",
+                        "x-fyrtal-schedule": schedule,
+                    },
+                    "body": "",
+                });
+                let detail = state
+                    .requests
+                    .ask(fn_host, question)
+                    .await
+                    .unwrap_or_else(|| json!({ "ok": false, "error": "host did not answer in time" }));
+                let _ = sqlx::query(
+                    "INSERT INTO audit_log (actor_name, action, target, detail, org_id)
+                     VALUES ('schedule', 'function.cron', $1, $2, $3)",
+                )
+                .bind(target_label)
+                .bind(detail)
+                .bind(org)
+                .execute(&state.pool)
+                .await;
+            });
+        }
+        return Ok(());
+    }
     deploy::lock_placement(&mut tx).await?;
     let started = if let Some(db) = job.strip_prefix("backup-").filter(|db| app.spec.databases.get(*db).is_some_and(|d| d.backup.is_some())) {
         crate::jobs::start_backup_run(&mut tx, &project, host, &app, db, "schedule").await

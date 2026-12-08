@@ -15,6 +15,7 @@ pub mod db;
 pub mod db_ha;
 pub mod db_tools;
 pub mod deploy;
+pub mod doctor;
 pub mod gitops;
 pub mod hooks;
 pub mod hosts;

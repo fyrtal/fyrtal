@@ -94,8 +94,9 @@ impl Prices {
                 }
             }
         }
-        // Jobs reserve nothing while they are not running.
+        // Jobs and scale-to-zero Wasm functions reserve nothing while idle.
         let jobs: Vec<&String> = app.spec.jobs.keys().collect();
+        let functions: Vec<&String> = app.spec.functions.keys().collect();
         let monthly = cents(total);
         json!({
             "monthly": monthly,
@@ -103,6 +104,7 @@ impl Prices {
             "currency": CURRENCY,
             "items": items,
             "jobs": jobs,
+            "functions": functions,
             "prices": { "cpu": self.cpu, "memory_gb": self.memory_gb, "volume_gb": self.volume_gb },
             // Stated wherever the price is shown: these are proposals, not a price list.
             "proposed": true,

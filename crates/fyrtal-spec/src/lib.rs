@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod cron;
+pub mod func;
 pub mod hash;
 pub mod pod;
 pub mod terminal;

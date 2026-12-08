@@ -33,6 +33,8 @@ Usage: host.sh --control-url URL --ca-file FILE --enroll-token TOKEN
                         per-pod user namespaces, hardened seccomp, and btrfs
                         rootfs quotas.
   --no-edge             Do not take public traffic on this host.
+  --wasm                Install and enable the fyrtal-wasm serverless function
+                        runtime on this host (<pod-prefix>::f000:1).
   --agent-arg ARG       One more argument for the agent, such as
                         --unlimited-volumes on a development machine. Repeat
                         for several.
@@ -40,7 +42,7 @@ END
 }
 
 control="" ca="" token="" zone="" prefix="" device="" pool_dir="" no_volumes=0
-name="" deny="" dns="" runtime="podman" with_edge=1 extra=""
+name="" deny="" dns="" runtime="podman" with_edge=1 with_wasm=0 extra=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --control-url) [ $# -ge 2 ] || die "$1 needs a value"; control="$2"; shift 2 ;;
@@ -56,6 +58,7 @@ while [ $# -gt 0 ]; do
     --pod-dns) [ $# -ge 2 ] || die "$1 needs a value"; dns="$2"; shift 2 ;;
     --runtime) [ $# -ge 2 ] || die "$1 needs a value"; runtime="$2"; shift 2 ;;
     --no-edge) with_edge=0; shift ;;
+    --wasm) with_wasm=1; shift ;;
     --agent-arg) [ $# -ge 2 ] || die "$1 needs a value"; extra="$extra $2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
@@ -93,6 +96,7 @@ install_binary fyrtal-agent
 install_binary fyrtal-supervisor
 install_binary fyrtal-dbtool
 [ "$with_edge" = 1 ] && install_binary fyrtal-edge
+[ "$with_wasm" = 1 ] && install_binary fyrtal-wasm
 mkdir -p "$etc_dir" /var/lib/fyrtal
 chmod 0711 /var/lib/fyrtal
 id fyrtal-proxy >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin fyrtal-proxy
@@ -101,6 +105,14 @@ if [ "$with_edge" = 1 ]; then
   mkdir -p /var/lib/fyrtal/edge
   chown root:fyrtal-edge /var/lib/fyrtal/edge
   chmod 2750 /var/lib/fyrtal/edge
+fi
+if [ "$with_wasm" = 1 ]; then
+  id fyrtal-wasm >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin fyrtal-wasm
+  mkdir -p /var/lib/fyrtal/wasm /run/fyrtal/wasm
+  chown fyrtal-wasm:fyrtal-wasm /var/lib/fyrtal/wasm
+  chmod 0750 /var/lib/fyrtal/wasm
+  chown root:fyrtal-wasm /run/fyrtal/wasm
+  chmod 2770 /run/fyrtal/wasm
 fi
 install -m 0644 "$ca" "$etc_dir/platform-ca.pem.new"
 mv -f "$etc_dir/platform-ca.pem.new" "$etc_dir/platform-ca.pem"
@@ -147,6 +159,8 @@ if [ "$runtime" = "crun" ] && [ -n "$pool" ]; then
   rootfs_pool="$pool/.rootfs"
   mkdir -p "$rootfs_pool"
 fi
+wasm_flag=""
+[ "$with_wasm" = 1 ] && wasm_flag="true"
 
 settings="$etc_dir/agent.env"
 write_once "$settings" <<END || true
@@ -160,7 +174,8 @@ FYRTAL_ZONE=$zone
 FYRTAL_POD_PREFIX=$prefix
 FYRTAL_RUNTIME=$runtime
 FYRTAL_PROXY_USER=fyrtal-proxy
-${name:+FYRTAL_HOST_NAME=$name
+${wasm_flag:+FYRTAL_WASM=$wasm_flag
+}${name:+FYRTAL_HOST_NAME=$name
 }${pool:+FYRTAL_VOLUME_POOL=$pool
 }${rootfs_pool:+FYRTAL_ROOTFS_POOL=$rootfs_pool
 }${deny:+FYRTAL_POD_DENY=$deny
@@ -249,6 +264,37 @@ WantedBy=multi-user.target
 END
 fi
 
+if [ "$with_wasm" = 1 ]; then
+  wasm_ip="${prefix%::/64}::f000:1"
+  cat >"$unit_dir/fyrtal-wasm.service" <<END
+[Unit]
+Description=Fyrtal Wasm serverless function runtime
+After=network-online.target fyrtal-agent.service
+Wants=network-online.target
+
+[Service]
+User=fyrtal-wasm
+Group=fyrtal-wasm
+ExecStartPre=+/sbin/ip -6 addr replace $wasm_ip/128 dev lo
+ExecStartPre=+/bin/mkdir -p /run/fyrtal/wasm
+ExecStartPre=+/bin/chown root:fyrtal-wasm /run/fyrtal/wasm
+ExecStartPre=+/bin/chmod 2770 /run/fyrtal/wasm
+ExecStart=$bin_dir/fyrtal-wasm run --listen-ip $wasm_ip --state-dir /var/lib/fyrtal/wasm --runtime-dir /run/fyrtal/wasm
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fyrtal/wasm /run/fyrtal/wasm
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+END
+fi
+
 systemctl daemon-reload
 systemctl enable fyrtal-pods fyrtal-agent >/dev/null 2>&1
 systemctl start fyrtal-pods
@@ -256,6 +302,10 @@ systemctl restart fyrtal-agent
 if [ "$with_edge" = 1 ]; then
   systemctl enable fyrtal-edge >/dev/null 2>&1
   systemctl restart fyrtal-edge
+fi
+if [ "$with_wasm" = 1 ]; then
+  systemctl enable fyrtal-wasm >/dev/null 2>&1
+  systemctl restart fyrtal-wasm
 fi
 
 registered() { [ -s /var/lib/fyrtal/host-identity.pem ] || journalctl -u fyrtal-agent -t fyrtal-agent -n 200 --no-pager 2>/dev/null | grep -q "registered as host"; }

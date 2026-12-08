@@ -139,6 +139,16 @@ enum Command {
         #[command(subcommand)]
         action: GitopsCommand,
     },
+    /// Run Fyrtal Doctor on a project: health score, reliability checks, security hygiene, and cost right-sizing
+    Doctor {
+        project: String,
+        /// Output raw JSON instead of the formatted scorecard
+        #[arg(long)]
+        json: bool,
+        /// Exit non-zero if any finding meets or exceeds this severity (`warning` or `critical`)
+        #[arg(long)]
+        fail_on: Option<String>,
+    },
     /// Turn a docker-compose.yml, a Procfile, a fly.toml or Kubernetes manifests into a spec, printed to standard output
     Translate {
         file: PathBuf,
@@ -1284,6 +1294,56 @@ async fn run(cli: Cli) -> Result<bool> {
                 Ok(true)
             }
         },
+        Command::Doctor { project, json: as_json, fail_on } => {
+            let api = Api::new(&cli)?;
+            let report = api.get(&format!("/v1/projects/{}/doctor", encode_segment(project))).await?;
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let score = report["score"].as_u64().unwrap_or(0);
+                let grade = report["grade"].as_str().unwrap_or("?");
+                let rev = report["revision"].as_i64().unwrap_or(0);
+                let sum = &report["summary"];
+                println!("Fyrtal Doctor — {project} (rev {rev})");
+                println!(
+                    "  Health score: {score}/100 (Grade {grade})  |  {} critical, {} warning, {} info",
+                    sum["critical"].as_u64().unwrap_or(0),
+                    sum["warning"].as_u64().unwrap_or(0),
+                    sum["info"].as_u64().unwrap_or(0),
+                );
+                let savings = sum["total_monthly_savings"].as_f64().unwrap_or(0.0);
+                if savings > 0.0 {
+                    println!(
+                        "  Potential savings: {:.2} {}/month",
+                        savings,
+                        sum["currency"].as_str().unwrap_or("EUR")
+                    );
+                }
+                let findings = report["findings"].as_array().cloned().unwrap_or_default();
+                if findings.is_empty() {
+                    println!("\n  All checks passed.");
+                } else {
+                    println!();
+                    for f in &findings {
+                        let sev = f["severity"].as_str().unwrap_or("info").to_uppercase();
+                        let cat = f["category"].as_str().unwrap_or("");
+                        let title = f["title"].as_str().unwrap_or("");
+                        let rem = f["remediation"].as_str().unwrap_or("");
+                        println!("  [{sev:<8}] ({cat}) {title}");
+                        println!("             -> {rem}");
+                    }
+                }
+            }
+            let critical = report["summary"]["critical"].as_u64().unwrap_or(0);
+            let warning = report["summary"]["warning"].as_u64().unwrap_or(0);
+            let failed = match fail_on.as_deref() {
+                Some("critical") => critical > 0,
+                Some("warning") => critical > 0 || warning > 0,
+                Some(other) => bail!("--fail-on must be `warning` or `critical`, got {other:?}"),
+                None => false,
+            };
+            Ok(!failed)
+        }
         Command::Translate { file, project, extra, image } => {
             let read = |path: &PathBuf| std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()));
             let mut body = json!({ "project": project, "main": read(file)? });

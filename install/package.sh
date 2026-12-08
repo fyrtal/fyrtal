@@ -31,7 +31,7 @@ docker run --rm --platform "linux/$arch" \
   sh -c "apk add --no-cache musl-dev cmake make >/dev/null \
     && cargo build --release --locked --workspace \
     && cd /target/release \
-    && cp fyrtal-control fyrtal-cloud fyrtal-agent fyrtal-supervisor fyrtal-dbtool fyrtal-edge /out/ \
+    && cp fyrtal-control fyrtal-cloud fyrtal-agent fyrtal-supervisor fyrtal-dbtool fyrtal-edge fyrtal-wasm /out/ \
     && cp fyrtal /out/cli/fyrtal-linux-$arch"
 
 cp "$root"/install/common.sh "$root"/install/control.sh "$root"/install/host.sh "$root"/install/upgrade.sh "$stage/"

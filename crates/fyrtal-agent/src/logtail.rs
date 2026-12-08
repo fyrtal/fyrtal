@@ -70,6 +70,22 @@ pub fn tail(pods_dir: &Path, id: &str, lines: usize) -> Value {
     tail_opts(pods_dir, id, lines, false)
 }
 
+/// The last `lines` JSONL entries of a serverless function `id` written by `fyrtal-wasm`.
+pub fn tail_function(logs_dir: &Path, id: &str, lines: usize) -> Value {
+    if !safe(id) {
+        return json!({ "error": "not a function id" });
+    }
+    let mut budget = MAX_BYTES;
+    let mut raw = last_lines(&logs_dir.join(format!("{id}.jsonl")), lines, &mut budget);
+    if raw.len() < lines {
+        let mut older = last_lines(&logs_dir.join(format!("{id}.1.jsonl")), lines - raw.len(), &mut budget);
+        older.append(&mut raw);
+        raw = older;
+    }
+    let entries: Vec<Value> = raw.iter().filter_map(|l| serde_json::from_slice(l).ok()).collect();
+    json!({ "pod": id, "lines": entries })
+}
+
 /// Like [`tail`], or when `previous` is true, returns up to `lines` entries from the
 /// container run that ended at the most recent supervisor exit marker.
 pub fn tail_opts(pods_dir: &Path, id: &str, lines: usize, previous: bool) -> Value {

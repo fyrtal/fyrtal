@@ -655,6 +655,7 @@ pub fn build_cloned_app(
                 zone: source_app.spec.zone.clone(),
                 arch: source_app.spec.arch,
                 services: BTreeMap::new(),
+                functions: BTreeMap::new(),
                 jobs: BTreeMap::new(),
                 databases: BTreeMap::new(),
                 buckets: BTreeMap::new(),
@@ -665,6 +666,7 @@ pub fn build_cloned_app(
         },
     };
     if target_app.spec.services.contains_key(target_database)
+        || target_app.spec.functions.contains_key(target_database)
         || target_app.spec.jobs.contains_key(target_database)
         || target_app.spec.buckets.contains_key(target_database)
     {

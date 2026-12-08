@@ -148,6 +148,9 @@ pub async fn pod_logs(
         "SELECT p.host_id FROM pods p JOIN projects pr ON pr.id = p.project_id
          WHERE pr.org_id = $1 AND pr.name = $2 AND p.id = $3
          UNION
+         SELECT f.host_id FROM functions f JOIN projects pr ON pr.id = f.project_id
+         WHERE pr.org_id = $1 AND pr.name = $2 AND f.id = $3
+         UNION
          SELECT j.host_id FROM job_runs j JOIN projects pr ON pr.id = j.project_id
          WHERE pr.org_id = $1 AND pr.name = $2 AND j.pod_id = $3 AND j.host_id IS NOT NULL
          LIMIT 1",
@@ -168,6 +171,83 @@ pub async fn pod_logs(
             "the pod's host did not answer in time; it may be down or cut off from the control plane",
         )),
     }
+}
+
+#[derive(Deserialize, Default)]
+pub struct InvokeFunctionBody {
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Invokes a serverless Wasm function on demand via its host's `fyrtal-wasm` control socket.
+pub async fn invoke_function(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, func)): Path<(String, String)>,
+    body: Option<Json<InvokeFunctionBody>>,
+) -> ApiResult<Json<Value>> {
+    let (actor, org) = user(&state, &headers, crate::api::WRITE).await?;
+    let row = sqlx::query(
+        "SELECT f.id, f.host_id
+         FROM functions f JOIN projects pr ON pr.id = f.project_id
+         WHERE pr.org_id = $1 AND pr.name = $2 AND f.name = $3 AND f.state = 'active'
+         ORDER BY f.id LIMIT 1",
+    )
+    .bind(org)
+    .bind(&name)
+    .bind(&func)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("project {name:?} has no active function {func:?}")))?;
+
+    let fn_id: String = row.get("id");
+    let host: Uuid = row.get("host_id");
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let method = payload.method.unwrap_or_else(|| "POST".to_string());
+    let path = payload.path.unwrap_or_else(|| "/".to_string());
+    let mut req_headers = sanitize_manual_invoke_headers(payload.headers);
+    req_headers.insert("x-fyrtal-trigger".into(), "manual".into());
+    let question = json!({
+        "kind": "invoke_function",
+        "function": fn_id,
+        "method": method,
+        "path": path,
+        "headers": req_headers,
+        "body": payload.body.unwrap_or_default(),
+    });
+    let answer = state.requests.ask(host, question).await.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the function's host did not answer in time; fyrtal-wasm may not be running on that host",
+        )
+    })?;
+    let mut tx = state.pool.begin().await?;
+    crate::db::audit(
+        &mut tx,
+        Some(actor.token_id),
+        &actor.name,
+        "function.invoke",
+        &format!("{name}/{func}"),
+        json!({ "function": fn_id, "status": answer["status"], "ok": answer["ok"], "duration_ms": answer["duration_ms"] }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+/// Drops reserved `x-fyrtal-*` headers (case-insensitively) from manual invoke requests
+/// so callers cannot spoof cron triggers or other host-owned metadata headers.
+fn sanitize_manual_invoke_headers(
+    mut headers: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    headers.retain(|k, _| !k.to_ascii_lowercase().starts_with("x-fyrtal-"));
+    headers
 }
 
 /// A command may run this long inside a pod; the host stops it then.
@@ -338,5 +418,16 @@ mod tests {
         let host = Uuid::new_v4();
         assert!(requests.ask(host, json!({ "kind": "logs" })).await.is_none());
         assert!(requests.take(host).is_empty(), "the host must not get a question nobody waits for");
+    }
+
+    #[test]
+    fn manual_invoke_strips_reserved_fyrtal_headers_case_insensitively() {
+        let mut raw = std::collections::BTreeMap::new();
+        raw.insert("x-fyrtal-trigger".into(), "cron".into());
+        raw.insert("X-Fyrtal-Schedule".into(), "* * * * *".into());
+        raw.insert("X-Custom".into(), "ok".into());
+        let cleaned = sanitize_manual_invoke_headers(raw);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned.get("X-Custom").map(String::as_str), Some("ok"));
     }
 }

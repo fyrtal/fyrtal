@@ -11,9 +11,9 @@ It is written in Rust and does not use Kubernetes.
 ## What it does
 
 - **One spec per project.** The spec is the only way to change what runs. A deploy shows a plan first, replaces pods one at a time, and goes back if the new version does not become healthy.
-- **Mutual TLS between services, without code changes.** Every project has its own certificate authority, so a service can only be reached by the services of its project that the spec names.
+- **Post-quantum mutual TLS between services, without code changes.** Every project has its own ECDSA P-384 certificate authority, and all internal traffic (pod-to-pod mesh and agent-to-control-plane) requires TLS 1.3 with post-quantum key exchange (`X25519MLKEM768` / `ML-KEM-1024`) and 256-bit ciphers, with zero classical-only key-exchange fallback. A service can only be reached by the services of its project that the spec names.
 - **Databases with volumes.** PostgreSQL and Redis run as part of the project, on btrfs volumes with snapshots.
-- **Public traffic.** Services get a hostname by default and can have their own, with certificates from Let's Encrypt.
+- **Public traffic.** Services get a hostname by default and can have their own, with certificates from Let's Encrypt and post-quantum-first TLS (`X25519MLKEM768` / `SECP256R1MLKEM768` with classical fallback) over HTTP/1.1, HTTP/2, and HTTP/3 (QUIC).
 - **Secrets, scheduled jobs, logs, metrics and a terminal** in the console and the command line.
 - **Logs to your own Loki.** Name a service of the project in the spec and every pod's lines are sent there through the mesh.
 - **Prometheus metrics on request.** A service says where its metrics are, a collector in the project is allowed to scrape, and each pod becomes a target reached over mutual TLS.

@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
+use fyrtal_spec::func::FunctionSpec;
 use fyrtal_spec::pod::PodSpec;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,15 @@ struct Cli {
     supervisor: String,
     #[arg(long, default_value = "podman")]
     podman: String,
+    /// Memory-backed directory shared with `fyrtal-wasm` (`desired.json`, `status.json`, `certs/`).
+    #[arg(long, env = "FYRTAL_WASM_RUNTIME_DIR", default_value = "/run/fyrtal/wasm")]
+    wasm_runtime_dir: PathBuf,
+    /// Persistent directory where `fyrtal-wasm` stores OCI blobs, `.cwasm` cache, and function logs.
+    #[arg(long, env = "FYRTAL_WASM_STATE_DIR", default_value = "/var/lib/fyrtal/wasm")]
+    wasm_state_dir: PathBuf,
+    /// Explicitly advertise that this compute host runs `fyrtal-wasm` (also auto-detected if `<wasm_runtime_dir>/status.json` exists).
+    #[arg(long, env = "FYRTAL_WASM")]
+    wasm: bool,
 }
 
 /// The pods the control plane wants here, and the generation that set describes.
@@ -133,6 +143,11 @@ struct Cli {
 struct Desired {
     generation: i64,
     pods: Vec<PodSpec>,
+    /// Serverless Wasm functions assigned to this host's `fyrtal-wasm` daemon.
+    #[serde(default)]
+    functions: Vec<FunctionSpec>,
+    /// Ids in `functions` a deploy is still bringing up: loaded by `fyrtal-wasm`, not yet serving.
+    standby_functions: Vec<String>,
     /// Per pod, the addresses of each service it uses.
     #[serde(default)]
     endpoints: std::collections::HashMap<String, Value>,
@@ -295,6 +310,8 @@ async fn main() -> Result<()> {
         // No generation yet: the first answer from the control plane always applies.
         generation: -1,
         pods: Vec::new(),
+        functions: Vec::new(),
+        standby_functions: Vec::new(),
         endpoints: Default::default(),
         access: Default::default(),
         scrape: Default::default(),
@@ -354,6 +371,7 @@ async fn main() -> Result<()> {
         write_endpoints(&pods, &desired);
         write_edge_table(&agent.cli.state_dir, &desired.edge);
         pods.reconcile(&desired.pods, &desired.private);
+        agent.write_wasm_desired(&desired);
     }
 
     let sync = tokio::spawn(sync_loop(agent.clone()));
@@ -552,6 +570,7 @@ impl Agent {
             "pod_prefix": self.cli.pod_prefix,
             "volume_mb": self.volumes.lock().await.as_ref().map_or(0, |v| v.pool_mb()),
             "agent_version": VERSION,
+            "wasm": self.wasm_enabled(),
             "csr_pem": request.csr_pem,
         });
         let response = self
@@ -673,6 +692,15 @@ impl Agent {
             for pod in &pods {
                 pod.validate().with_context(|| format!("pod {}", pod.id))?;
             }
+            let functions: Vec<FunctionSpec> = if answer["functions"].is_array() {
+                serde_json::from_value(answer["functions"].clone())
+                    .context("answer has functions this agent cannot read")?
+            } else {
+                Vec::new()
+            };
+            for func in &functions {
+                func.validate().with_context(|| format!("function {}", func.id))?;
+            }
             let volumes: Vec<VolumeWant> = serde_json::from_value(answer["volumes"].clone()).unwrap_or_default();
             for v in &volumes {
                 if !volumes::valid_id(&v.id) {
@@ -681,6 +709,8 @@ impl Agent {
             }
             desired.generation = answer["generation"].as_i64().context("answer has no generation")?;
             desired.pods = pods;
+            desired.functions = functions;
+            desired.standby_functions = serde_json::from_value(answer["standby_functions"].clone()).unwrap_or_default();
             desired.endpoints = serde_json::from_value(answer["endpoints"].clone()).unwrap_or_default();
             desired.access = serde_json::from_value(answer["access"].clone()).unwrap_or_default();
             desired.scrape = serde_json::from_value(answer["scrape"].clone()).unwrap_or_default();
@@ -692,7 +722,12 @@ impl Agent {
                 public: serde_json::from_value(answer["public"].clone()).unwrap_or_default(),
             };
             desired.seal_secrets(&self.host_key)?;
-            eprintln!("fyrtal-agent: generation {} wants {} pods", desired.generation, desired.pods.len());
+            eprintln!(
+                "fyrtal-agent: generation {} wants {} pods, {} functions",
+                desired.generation,
+                desired.pods.len(),
+                desired.functions.len()
+            );
         }
         if let Some(edge) = new_edge {
             desired.edge = edge;
@@ -707,9 +742,10 @@ impl Agent {
 
     /// Brings the host in line with the wanted set: certificates, endpoints, supervisors.
     async fn apply(&self) {
-        // Certificates first, so a new pod can accept connections as soon as it starts.
+        // Certificates first, so a new pod or function can accept connections as soon as it starts.
         // Failing to get one does not stop the pod: its supervisor waits for the file.
         self.renew_pod_certificates().await;
+        self.renew_function_certificates().await;
         // Carry out any pending volume restores without holding locks across the stop-wait sleep.
         self.restore_volumes().await;
         let desired = self.desired.lock().await;
@@ -740,6 +776,200 @@ impl Agent {
         write_edge_table(&self.cli.state_dir, &desired.edge);
         // Also restarts supervisors that died since the last pass.
         pods.reconcile(&desired.pods, &desired.private);
+        self.write_wasm_desired(&desired);
+    }
+
+    fn wasm_enabled(&self) -> bool {
+        self.cli.role != "edge"
+            && (self.cli.wasm || self.cli.wasm_runtime_dir.join("status.json").exists())
+    }
+
+    /// Renews project mTLS leaf certificates for serverless Wasm functions on this host.
+    async fn renew_function_certificates(&self) {
+        let certs_dir = self.cli.wasm_runtime_dir.join("certs");
+        let due: Vec<String> = {
+            let desired = self.desired.lock().await;
+            desired
+                .functions
+                .iter()
+                .filter(|f| {
+                    let path = certs_dir.join(format!("{}.json", f.id));
+                    let fresh = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age < RENEW_HOST_CERTIFICATE_AFTER);
+                    !fresh
+                })
+                .map(|f| f.id.clone())
+                .collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        if fs::create_dir_all(&certs_dir).is_err() {
+            return;
+        }
+        let Ok(client) = self.client().await else {
+            return;
+        };
+        for id in due {
+            let stored: Result<()> = async {
+                let request = fyrtal_pki::new_key_and_csr()?;
+                let response = client
+                    .post(self.url(&format!("/v1/agent/functions/{id}/certificate")))
+                    .json(&json!({ "csr_pem": request.csr_pem }))
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await?;
+                if !response.status().is_success() {
+                    bail!("control plane answered {}", response.status());
+                }
+                let answer: Value = response.json().await?;
+                let field = |k: &str| answer[k].as_str().ok_or_else(|| anyhow!("the answer has no {k}"));
+                let bundle = json!({
+                    "identity": field("identity")?,
+                    "ca_pem": field("ca_pem")?,
+                    "cert_pem": field("cert_pem")?,
+                    "key_pem": request.key_pem,
+                });
+                write_private(&certs_dir.join(format!("{id}.json")), &serde_json::to_vec_pretty(&bundle)?)
+            }
+            .await;
+            match stored {
+                Ok(()) => eprintln!("fyrtal-agent: stored a certificate for function {id}"),
+                Err(e) => {
+                    eprintln!("fyrtal-agent: cannot renew certificate for function {id}: {e:#}");
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Writes `<wasm_runtime_dir>/desired.json` atomically for `fyrtal-wasm`.
+    fn write_wasm_desired(&self, desired: &Desired) {
+        let desired_path = self.cli.wasm_runtime_dir.join("desired.json");
+        if desired.functions.is_empty() && !desired_path.exists() && !self.wasm_enabled() {
+            return;
+        }
+        if let Err(e) = fs::create_dir_all(&self.cli.wasm_runtime_dir) {
+            eprintln!("fyrtal-agent: cannot create {}: {e}", self.cli.wasm_runtime_dir.display());
+            return;
+        }
+        let certs_dir = self.cli.wasm_runtime_dir.join("certs");
+        let mut secrets = serde_json::Map::new();
+        let mut registry = serde_json::Map::new();
+        let mut endpoints = serde_json::Map::new();
+        let mut access = serde_json::Map::new();
+        let mut mesh_certs = serde_json::Map::new();
+        let mut public_certs = serde_json::Map::new();
+        let active_ids: std::collections::HashSet<&str> = desired.functions.iter().map(|f| f.id.as_str()).collect();
+
+        for f in &desired.functions {
+            if let Some(s) = desired.private.secrets.get(&f.id) {
+                secrets.insert(f.id.clone(), json!(s));
+            }
+            if let Some(r) = desired.private.registry.get(&f.id) {
+                registry.insert(f.id.clone(), json!(r));
+            }
+            if let Some(ep) = desired.endpoints.get(&f.id) {
+                endpoints.insert(f.id.clone(), ep.clone());
+            }
+            if let Some(callers) = desired.access.get(&f.id).and_then(|v| v.get("callers")) {
+                access.insert(f.id.clone(), callers.clone());
+            }
+            if let Some(pub_c) = desired.private.public.get(&f.id) {
+                public_certs.insert(f.id.clone(), json!(pub_c));
+            }
+            if let Some(cert) = load_json::<Value>(&certs_dir.join(format!("{}.json", f.id))) {
+                mesh_certs.insert(f.id.clone(), cert);
+            }
+        }
+        // Prune stale function cert bundles no longer in the desired set.
+        if let Ok(entries) = fs::read_dir(&certs_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) {
+                    if !active_ids.contains(stem) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        let payload = json!({
+            "generation": desired.generation,
+            "functions": desired.functions,
+            "standby": desired.standby_functions,
+            "secrets": secrets,
+            "registry": registry,
+            "endpoints": endpoints,
+            "access": access,
+            "mesh_certs": mesh_certs,
+            "public_certs": public_certs,
+            "edge_key_hex": desired.edge.get("key").and_then(Value::as_str),
+        });
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        // Mode 0640 and the directory's group, so unprivileged `fyrtal-wasm` (group-owner of
+        // `wasm_runtime_dir`) can read it. The group is set by hand and checked on every pass:
+        // after a reboot this agent may create the directory before the daemon's unit has given
+        // it its group and setgid bit, and a file written then would stay root's alone.
+        let readable_by_daemon = |path: &Path| -> std::io::Result<()> {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let group = fs::metadata(&self.cli.wasm_runtime_dir)?.gid();
+            let meta = fs::metadata(path)?;
+            if meta.gid() != group {
+                std::os::unix::fs::chown(path, None, Some(group))?;
+            }
+            if meta.mode() & 0o777 != 0o640 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o640))?;
+            }
+            Ok(())
+        };
+        if fs::read(&desired_path).ok().as_deref() == Some(bytes.as_slice()) {
+            if let Err(e) = readable_by_daemon(&desired_path) {
+                eprintln!("fyrtal-agent: cannot set the group of {}: {e}", desired_path.display());
+            }
+            return;
+        }
+        let tmp = desired_path.with_extension("json.tmp");
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o640)
+                .open(&tmp)?;
+            file.write_all(&bytes)?;
+            readable_by_daemon(&tmp)?;
+            fs::rename(&tmp, &desired_path)
+        })();
+        if let Err(e) = written {
+            eprintln!("fyrtal-agent: cannot write {}: {e}", desired_path.display());
+        }
+    }
+
+    /// Reads per-function status reported by `fyrtal-wasm` from `<wasm_runtime_dir>/status.json`.
+    fn read_wasm_statuses(&self) -> Vec<Value> {
+        let Some(status_doc) = load_json::<Value>(&self.cli.wasm_runtime_dir.join("status.json")) else {
+            return Vec::new();
+        };
+        let Some(map) = status_doc.get("functions").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        // The generation the daemon had loaded when it wrote this: the control plane uses it to
+        // tell a report about what it just asked for from one written before.
+        let generation = status_doc.get("generation").and_then(Value::as_i64).unwrap_or(0);
+        map.iter()
+            .filter_map(|(id, val)| {
+                let mut obj = val.as_object()?.clone();
+                obj.insert("id".into(), json!(id));
+                obj.insert("generation".into(), json!(generation));
+                Some(Value::Object(obj))
+            })
+            .collect()
     }
 
     /// Carries out restores that were asked for and not done yet. The pod using
@@ -941,6 +1171,16 @@ impl Agent {
                 }
                 continue;
             }
+            if request["kind"].as_str() == Some("invoke_function") {
+                let sock = self.cli.wasm_runtime_dir.join("control.sock");
+                let request = request.clone();
+                let (client, url) = (client.clone(), self.url(&format!("/v1/agent/requests/{id}")));
+                tokio::spawn(async move {
+                    let answer = invoke_wasm_function(&sock, &request).await;
+                    let _ = client.post(url).json(&answer).timeout(Duration::from_secs(10)).send().await;
+                });
+                continue;
+            }
             // A log is read in a task of its own, off the threads that serve everything else and
             // without the lock on the pods: one slow disk or one long log holds up nobody.
             if request["kind"].as_str() == Some("logs") {
@@ -948,11 +1188,18 @@ impl Agent {
                 let previous = request["previous"].as_bool().unwrap_or(false);
                 let pod = request["pod"].as_str().unwrap_or_default().to_string();
                 let pods_dir = self.cli.state_dir.join("pods");
+                let wasm_logs_dir = self.cli.wasm_state_dir.join("logs");
                 let readers = self.log_readers.clone();
                 let (client, url) = (client.clone(), self.url(&format!("/v1/agent/requests/{id}")));
                 tokio::spawn(async move {
                     let Ok(_turn) = readers.acquire().await else { return };
-                    let answer = tokio::task::spawn_blocking(move || logtail::tail_opts(&pods_dir, &pod, lines, previous))
+                    let answer = tokio::task::spawn_blocking(move || {
+                        if pod.starts_with("fn-") {
+                            logtail::tail_function(&wasm_logs_dir, &pod, lines)
+                        } else {
+                            logtail::tail_opts(&pods_dir, &pod, lines, previous)
+                        }
+                    })
                         .await
                         .unwrap_or_else(|_| json!({ "error": "the log could not be read" }));
                     let _ = client.post(url).json(&answer).timeout(Duration::from_secs(10)).send().await;
@@ -980,6 +1227,7 @@ impl Agent {
             };
             (self.pods.lock().await.statuses(&desired.pods), volumes, desired.generation, desired.edge_generation)
         };
+        let fn_statuses = self.read_wasm_statuses();
         let response = self
             .client()
             .await?
@@ -988,7 +1236,8 @@ impl Agent {
             // in place here: `apply` ran just above, with this set.
             .json(&json!({
                 "agent_version": VERSION, "generation": generation, "edge_generation": edge_generation,
-                "pods": statuses, "volumes": volumes,
+                "wasm": self.wasm_enabled(),
+                "pods": statuses, "functions": fn_statuses, "volumes": volumes,
             }))
             .timeout(Duration::from_secs(10))
             .send()
@@ -997,6 +1246,39 @@ impl Agent {
             self.forget_identity().await;
         }
         self.renew_host_certificate().await
+    }
+}
+
+/// Invokes a loaded function via `fyrtal-wasm`'s Unix domain control socket.
+async fn invoke_wasm_function(sock: &Path, request: &Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_secs(3), tokio::net::UnixStream::connect(sock)).await
+    else {
+        return json!({ "ok": false, "error": format!("cannot connect to fyrtal-wasm control socket {}", sock.display()) });
+    };
+    let mut payload = serde_json::to_vec(&json!({
+        "op": "invoke",
+        "function": request["function"],
+        "method": request.get("method").and_then(Value::as_str).unwrap_or("POST"),
+        "path": request.get("path").and_then(Value::as_str).unwrap_or("/.fyrtal/cron"),
+        "headers": request.get("headers").cloned().unwrap_or_else(|| json!({})),
+        "body": request.get("body").and_then(Value::as_str).unwrap_or(""),
+    }))
+    .unwrap_or_default();
+    payload.push(b'\n');
+    if let Err(e) = stream.write_all(&payload).await {
+        return json!({ "ok": false, "error": format!("writing to fyrtal-wasm control socket: {e}") });
+    }
+    let _ = stream.flush().await;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    match tokio::time::timeout(Duration::from_secs(35), reader.read_line(&mut line)).await {
+        Ok(Ok(n)) if n > 0 => serde_json::from_str::<Value>(&line)
+            .unwrap_or_else(|e| json!({ "ok": false, "error": format!("invalid reply from fyrtal-wasm: {e}") })),
+        Ok(Ok(_)) => json!({ "ok": false, "error": "fyrtal-wasm closed control socket without replying" }),
+        Ok(Err(e)) => json!({ "ok": false, "error": format!("reading from fyrtal-wasm: {e}") }),
+        Err(_) => json!({ "ok": false, "error": "function invocation timed out waiting for fyrtal-wasm" }),
     }
 }
 

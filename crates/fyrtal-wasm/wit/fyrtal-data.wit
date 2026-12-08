@@ -1,0 +1,65 @@
+package fyrtal:data@0.1.0;
+
+/// Direct PostgreSQL access over Fyrtal's project mTLS mesh.
+///
+/// Guests reference databases only by their logical `uses:` name (such as `"main"`,
+/// `"main-read"`, or `"main-pooler"`). Credentials and mTLS certificates never enter
+/// Wasm guest memory.
+interface postgres {
+  record query-result {
+    columns: list<string>,
+    rows: list<list<option<string>>>,
+    rows-affected: u64,
+  }
+
+  /// Runs a parameterized SQL query (`$1`, `$2`, ...) against a declared Postgres binding.
+  query: func(
+    binding: string,
+    sql: string,
+    params: list<option<string>>,
+  ) -> result<query-result, string>;
+
+  /// Runs a parameterized DML/DDL statement and returns rows affected.
+  execute: func(
+    binding: string,
+    sql: string,
+    params: list<option<string>>,
+  ) -> result<u64, string>;
+}
+
+/// Direct Redis access over Fyrtal's project mTLS mesh.
+interface redis {
+  variant value {
+    nil,
+    ok(string),
+    int(s64),
+    bulk(list<u8>),
+    array(list<option<list<u8>>>),
+  }
+
+  /// Executes any Redis command (e.g. `command = "INCR"`, `args = [b"hits"]`).
+  execute: func(
+    binding: string,
+    command: string,
+    args: list<list<u8>>,
+  ) -> result<value, string>;
+
+  /// Convenience UTF-8 GET helper.
+  get: func(binding: string, key: string) -> result<option<string>, string>;
+
+  /// Convenience UTF-8 SET helper (`ttl-secs = none` means no expiry).
+  set: func(
+    binding: string,
+    key: string,
+    val: string,
+    ttl-secs: option<u64>,
+  ) -> result<_, string>;
+
+  /// Convenience DEL helper returning the number of keys removed.
+  del: func(binding: string, keys: list<string>) -> result<u64, string>;
+}
+
+world data-host {
+  import postgres;
+  import redis;
+}

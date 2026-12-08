@@ -97,6 +97,7 @@ pub fn router_with_extra(state: AppState, extra: Router<()>) -> Router {
         .merge(crate::db_ha::routes())
         .merge(crate::db_tools::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::doctor::routes())
         .merge(crate::standalone_oidc::routes())
         .route("/v1/projects/{name}/revisions", get(list_revisions))
         .route("/v1/projects/{name}/revisions/{number}", get(get_revision))
@@ -125,6 +126,7 @@ pub fn router_with_extra(state: AppState, extra: Router<()>) -> Router {
         .route("/v1/projects/{name}/scale", axum::routing::post(scale_service))
         .route("/v1/projects/{name}/jobs", get(crate::jobs::list_runs))
         .route("/v1/projects/{name}/jobs/{job}/run", axum::routing::post(crate::jobs::run_job))
+        .route("/v1/projects/{name}/functions/{func}/invoke", axum::routing::post(crate::requests::invoke_function))
         .route("/v1/projects/{name}/databases/{database}/import", axum::routing::post(crate::jobs::import_database))
         .route("/v1/projects/{name}/databases/{database}/backup", axum::routing::post(crate::jobs::backup_database))
         .route("/v1/projects/{name}/databases/{database}/restore", axum::routing::post(crate::jobs::restore_database))
@@ -501,6 +503,35 @@ fn graph(app: &Application, apps_domain: Option<&str>, label: &str) -> Value {
             json!({ "from": name, "to": to, "port": (!is_bucket).then_some(port), "bucket": is_bucket })
         }));
     }
+    for (name, func) in &s.functions {
+        let default = apps_domain
+            .filter(|_| func.public)
+            .map(|domain| deploy::default_hostname(name, label, domain));
+        for hostname in func.host.iter().chain(&default) {
+            nodes.push(json!({ "name": hostname, "kind": "ingress", "service": name, "own": func.host.as_ref() == Some(hostname) }));
+            edges.push(json!({ "from": hostname, "to": name, "port": 443, "public": true }));
+        }
+        nodes.push(json!({
+            "name": name,
+            "kind": "function",
+            "image": func.image,
+            "host": func.host,
+            "public": func.is_public(),
+            "public_default": func.public,
+            "max_memory": func.max_memory,
+            "timeout_ms": func.timeout_ms,
+            "max_concurrency": func.max_concurrency,
+            "egress": func.egress,
+            "schedule": func.schedule,
+        }));
+        edges.extend(func.uses.ports().into_iter().map(|(to, port)| {
+            let is_bucket = s.buckets.contains_key(to);
+            let is_db = s.databases.contains_key(to)
+                || app.read_replica_primary(to).is_some()
+                || app.pooler_primary(to).is_some();
+            json!({ "from": name, "to": to, "port": (!is_bucket && !is_db).then_some(port), "bucket": is_bucket, "wit": is_db })
+        }));
+    }
     for (hostname, paths) in &s.routes {
         let owner = app.route_owners().into_iter().find(|(h, _)| h == hostname).map(|(_, s)| s);
         nodes.push(json!({ "name": hostname, "kind": "ingress", "service": owner, "own": true, "routes": paths }));
@@ -572,6 +603,15 @@ fn plan_notes(app: &Application, placed: &deploy::Placement) -> Vec<String> {
                     (true, true) => format!("read replicas of database {primary} are updated on their volumes"),
                     (true, false) => format!("read replicas of database {primary} start streaming from the primary"),
                     (false, true) => format!("read replicas of database {primary} scale down; removed replica volumes are kept, detached"),
+                    _ => continue,
+                });
+                continue;
+            }
+            if app.spec.functions.contains_key(name) {
+                notes.push(match (starts, stops) {
+                    (true, true) => format!("function {name} is updated atomically (scale-to-zero, 0.00 EUR/mo idle)"),
+                    (true, false) => format!("function {name} is deployed (scale-to-zero, 0.00 EUR/mo idle)"),
+                    (false, true) => format!("function {name} is removed"),
                     _ => continue,
                 });
                 continue;
@@ -1551,6 +1591,45 @@ pub(crate) async fn get_project(
     })
     .collect();
     let jobs = crate::jobs::latest_runs(&state, id).await?;
+    let functions: Vec<Value> = sqlx::query(
+        "SELECT f.id, f.name, f.revision, f.service_address, f.state, f.leaving, f.spec, f.status,
+                h.name AS host,
+                extract(epoch FROM now() - f.status_at)::double precision AS status_age
+         FROM functions f JOIN hosts h ON h.id = f.host_id
+         WHERE f.project_id = $1 AND f.state <> 'planned' ORDER BY f.name, f.id",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?
+    .iter()
+    .map(|r| {
+        let spec: Value = r.get("spec");
+        let status: Option<Value> = r.get("status");
+        let field = |k: &str| status.as_ref().and_then(|s| s.get(k)).cloned().unwrap_or(Value::Null);
+        json!({
+            "id": r.get::<String, _>("id"),
+            "name": r.get::<String, _>("name"),
+            "state": r.get::<String, _>("state"),
+            "leaving": r.get::<bool, _>("leaving"),
+            "host": r.get::<String, _>("host"),
+            "revision": r.get::<i32, _>("revision"),
+            "service_address": r.get::<String, _>("service_address"),
+            "image": spec["image"],
+            "max_memory_mb": spec["max_memory_mb"],
+            "timeout_ms": spec["timeout_ms"],
+            "max_concurrency": spec["max_concurrency"],
+            "phase": field("phase"),
+            "health": field("health"),
+            "digest": field("digest"),
+            "requests_total": field("requests_total"),
+            "errors_total": field("errors_total"),
+            "timeouts_total": field("timeouts_total"),
+            "oom_total": field("oom_total"),
+            "error": field("error"),
+            "status_age_secs": r.get::<Option<f64>, _>("status_age").map(f64::round),
+        })
+    })
+    .collect();
 
     let spec: Option<String> = p.get("spec");
     let app = spec.as_deref().and_then(|s| Application::parse(s).ok());
@@ -1586,6 +1665,7 @@ pub(crate) async fn get_project(
             .map(|a| state.prices.breakdown(a))
             .unwrap_or_else(|| json!({ "monthly": monthly, "currency": crate::cost::CURRENCY, "items": [] })),
         "pods": pods,
+        "functions": functions,
         // What flows along each connection right now, added up over the pods of the calling service.
         "flows": flows,
         "volumes": volumes,

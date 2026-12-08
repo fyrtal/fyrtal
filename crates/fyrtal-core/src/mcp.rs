@@ -329,6 +329,18 @@ pub fn tools_for_actor(role: &str, is_agent: bool) -> Vec<Value> {
             }),
         ));
         tools.push(tool_def(
+            "diagnose_project",
+            "Run Fyrtal Doctor on a project: returns a 0-100 health score (A-F) and prioritized findings across reliability, OOM/CPU pressure, cost right-sizing savings, backups, secrets hygiene, and TLS certificates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"],
+                "additionalProperties": false
+            }),
+        ));
+        tools.push(tool_def(
             "list_deploys",
             "List recent deploys of a project with reason, state, phase, actor, and duration.",
             json!({
@@ -530,6 +542,7 @@ async fn call_tool(state: &AppState, actor: &Actor, org: Uuid, name: &str, args:
         "get_spec" => tool_get_spec(state, actor, org, args).await,
         "get_logs" => tool_get_logs(state, actor, org, args).await,
         "get_usage" => tool_get_usage(state, actor, org, args).await,
+        "diagnose_project" => tool_diagnose_project(state, actor, org, args).await,
         "list_deploys" => tool_list_deploys(state, actor, org, args).await,
         "get_deploy" => tool_get_deploy(state, actor, org, args).await,
         "list_secrets" => tool_list_secrets(state, actor, org, args).await,
@@ -541,6 +554,20 @@ async fn call_tool(state: &AppState, actor: &Actor, org: Uuid, name: &str, args:
         "set_secret" => tool_set_secret(state, actor, org, args).await,
         "run_command" => tool_run_command(state, actor, org, args).await,
         other => tool_err(format!("unknown tool {other:?}; call tools/list to see available tools"), None),
+    }
+}
+
+async fn tool_diagnose_project(state: &AppState, actor: &Actor, org: Uuid, args: &Value) -> Value {
+    let project = match req_str(args, "project") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Err(e) = check_project_access(state, actor, org, project, "viewer").await {
+        return e;
+    }
+    match crate::doctor::diagnose_project(state, org, project).await {
+        Ok(report) => tool_ok(serde_json::to_value(report).unwrap_or(Value::Null)),
+        Err(e) => api_err_to_tool(e),
     }
 }
 

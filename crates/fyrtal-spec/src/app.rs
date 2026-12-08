@@ -60,6 +60,9 @@ pub struct AppSpec {
     pub jobs: BTreeMap<String, Job>,
     #[serde(default)]
     pub databases: BTreeMap<String, Database>,
+    /// Serverless scale-to-zero Wasm functions (`wasi:http/proxy` / Spin OCI artifacts).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub functions: BTreeMap<String, Function>,
     /// S3-compatible object storage buckets: platform-managed or 3rd-party (AWS S3, R2, Hetzner, B2, Garage).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buckets: BTreeMap<String, Bucket>,
@@ -723,6 +726,66 @@ fn default_database_resources() -> Resources {
     }
 }
 
+/// A serverless scale-to-zero WebAssembly function (`wasi:http/proxy` / Spin OCI artifact).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Function {
+    /// OCI Wasm / Spin registry image reference.
+    pub image: String,
+    /// Public hostname routed to this function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Gives the function a public hostname under the platform's own domain.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub public: bool,
+    /// Project services, functions, or S3 buckets this function connects to.
+    #[serde(default)]
+    pub uses: Uses,
+    /// Explicit external HTTP/HTTPS origins this function is allowed to call (deny-by-default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<String>,
+    /// Plain environment variables injected into `wasi:cli/environment`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Maximum Wasm linear memory per invocation (default `"32Mi"`, range `4Mi..=256Mi`).
+    #[serde(default = "default_function_memory")]
+    pub max_memory: String,
+    /// Maximum wall-clock / epoch timeout per invocation in milliseconds (default `5000`, range `100..=30000`).
+    #[serde(default = "default_function_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Maximum concurrent invocations per host (default `64`, range `1..=1024`).
+    #[serde(default = "default_function_concurrency")]
+    pub max_concurrency: u32,
+    /// Optional 5-field UTC cron schedule (e.g. `"*/5 * * * *"`). Fires `POST /.fyrtal/cron`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+}
+
+impl Function {
+    /// Whether the function is reachable from the internet directly.
+    pub fn is_public(&self) -> bool {
+        self.public || self.host.is_some()
+    }
+}
+
+fn default_function_memory() -> String {
+    format!("{}Mi", crate::func::DEFAULT_FUNCTION_MEMORY_MB)
+}
+fn default_function_timeout_ms() -> u64 {
+    crate::func::DEFAULT_FUNCTION_TIMEOUT_MS
+}
+fn default_function_concurrency() -> u32 {
+    crate::func::DEFAULT_FUNCTION_CONCURRENCY
+}
+
+/// A compiled function ready to be stored and sent to a host's `fyrtal-wasm` daemon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledFunction {
+    pub spec: crate::func::FunctionSpec,
+    /// Variable name to the way its value is derived (e.g. managed bucket credentials).
+    pub derived: BTreeMap<String, Derived>,
+}
+
 /// What a service or job connects to: other services and databases, each
 /// reached on a port of the pod's own `localhost`.
 ///
@@ -1295,8 +1358,8 @@ impl Application {
         check_name(&mut p, "spec.zone", &self.spec.zone, 30);
 
         let s = &self.spec;
-        if s.services.is_empty() && s.jobs.is_empty() && s.databases.is_empty() {
-            p.push("spec declares no services, jobs or databases".to_string());
+        if s.services.is_empty() && s.jobs.is_empty() && s.databases.is_empty() && s.functions.is_empty() {
+            p.push("spec declares no services, jobs, databases or functions".to_string());
         }
 
         // A name identifies one resource across all kinds, because `uses` refers to it.
@@ -1305,6 +1368,7 @@ impl Application {
             ("service", s.services.keys().collect::<Vec<_>>()),
             ("job", s.jobs.keys().collect()),
             ("database", s.databases.keys().collect()),
+            ("function", s.functions.keys().collect()),
             ("bucket", s.buckets.keys().collect()),
         ] {
             for name in names {
@@ -1345,6 +1409,7 @@ impl Application {
         let targets: Vec<&str> = s
             .services
             .keys()
+            .chain(s.functions.keys())
             .chain(s.databases.keys())
             .chain(s.buckets.keys())
             .chain(read_targets.iter())
@@ -1423,14 +1488,58 @@ impl Application {
             }
             check_files(&mut p, &at, &svc.files, &svc.secret_files, &s.secrets, svc.volume.as_ref().map(|v| v.mount.as_str()));
         }
+        for (name, func) in &s.functions {
+            let at = format!("functions.{name}");
+            check_image(&mut p, &at, &func.image);
+            check_env(&mut p, &at, &func.env);
+            check_uses(&mut p, &at, name, &func.uses, &targets, None);
+            if let Some(sched) = &func.schedule {
+                if let Err(e) = crate::cron::Schedule::parse(sched) {
+                    p.push(format!("{at}.schedule: {e}"));
+                }
+            }
+            if let Some(host) = &func.host {
+                check_hostname(&mut p, &at, host);
+                if !hosts_seen.insert(host.as_str()) {
+                    p.push(format!("{at}.host {host:?} is already used by another service or function"));
+                }
+            }
+            match parse_size_mb(&func.max_memory) {
+                Ok(mb) if (crate::func::MIN_FUNCTION_MEMORY_MB..=crate::func::MAX_FUNCTION_MEMORY_MB).contains(&mb) => {}
+                Ok(mb) => p.push(format!(
+                    "{at}.maxMemory ({mb}Mi) must be between {}Mi and {}Mi",
+                    crate::func::MIN_FUNCTION_MEMORY_MB,
+                    crate::func::MAX_FUNCTION_MEMORY_MB
+                )),
+                Err(e) => p.push(format!("{at}.maxMemory: {e}")),
+            }
+            if !(crate::func::MIN_FUNCTION_TIMEOUT_MS..=crate::func::MAX_FUNCTION_TIMEOUT_MS).contains(&func.timeout_ms) {
+                p.push(format!(
+                    "{at}.timeoutMs ({}) must be between {} and {}",
+                    func.timeout_ms,
+                    crate::func::MIN_FUNCTION_TIMEOUT_MS,
+                    crate::func::MAX_FUNCTION_TIMEOUT_MS
+                ));
+            }
+            if func.max_concurrency == 0 || func.max_concurrency > crate::func::MAX_FUNCTION_CONCURRENCY {
+                p.push(format!(
+                    "{at}.maxConcurrency ({}) must be between 1 and {}",
+                    func.max_concurrency,
+                    crate::func::MAX_FUNCTION_CONCURRENCY
+                ));
+            }
+            for origin in &func.egress {
+                check_egress_origin(&mut p, &at, origin);
+            }
+        }
         for (hostname, paths) in &s.routes {
             let at = format!("routes.{hostname}");
             check_hostname(&mut p, &at, hostname);
             if !hosts_seen.insert(hostname.as_str()) {
-                p.push(format!("{at}: hostname {hostname:?} is already declared on a service or another route"));
+                p.push(format!("{at}: hostname {hostname:?} is already declared on a service, function or another route"));
             }
             if paths.is_empty() {
-                p.push(format!("{at}: must map at least one path prefix to a service"));
+                p.push(format!("{at}: must map at least one path prefix to a service or function"));
             }
             for (path, target) in paths {
                 if !path.starts_with('/')
@@ -1440,12 +1549,12 @@ impl Application {
                 {
                     p.push(format!("{at}: path {path:?} must start with / and contain no spaces, '?' or '#'"));
                 }
-                match s.services.get(target) {
-                    None => p.push(format!("{at}: path {path:?} targets unknown service {target:?}")),
-                    Some(svc) if svc.port.is_none() => {
-                        p.push(format!("{at}: path {path:?} targets service {target:?}, which declares no port"))
+                if let Some(svc) = s.services.get(target) {
+                    if svc.port.is_none() {
+                        p.push(format!("{at}: path {path:?} targets service {target:?}, which declares no port"));
                     }
-                    Some(_) => {}
+                } else if !s.functions.contains_key(target) {
+                    p.push(format!("{at}: path {path:?} targets unknown service or function {target:?}"));
                 }
             }
         }
@@ -1455,6 +1564,7 @@ impl Application {
             .iter()
             .map(|(n, svc)| (format!("services.{n}"), &svc.uses))
             .chain(s.jobs.iter().map(|(n, job)| (format!("jobs.{n}"), &job.uses)))
+            .chain(s.functions.iter().map(|(n, f)| (format!("functions.{n}"), &f.uses)))
         {
             for u in &uses.0 {
                 if s.services.get(&u.name).is_some_and(|t| t.port.is_none()) {
@@ -2721,7 +2831,10 @@ impl Application {
     /// The service mapped to `/` receives edge traffic for the hostname (or, if `/` is absent,
     /// the shortest path prefix).
     pub fn route_owners(&self) -> Vec<(String, String)> {
-        let is_active = |svc: &str| self.spec.services.get(svc).is_some_and(|s| s.replicas > 0);
+        let is_active = |target: &str| {
+            self.spec.services.get(target).is_some_and(|s| s.replicas > 0)
+                || self.spec.functions.contains_key(target)
+        };
         let mut out = Vec::with_capacity(self.spec.routes.len());
         for (hostname, paths) in &self.spec.routes {
             if let Some(root_svc) = paths.get("/").filter(|s| is_active(s)) {
@@ -2737,6 +2850,255 @@ impl Application {
             } else if let Some((_, svc)) = paths.iter().min_by_key(|(p, _)| (p.len(), p.as_str())) {
                 out.push((hostname.clone(), svc.clone()));
             }
+        }
+        out
+    }
+
+    /// Compiles every declared `spec.functions` entry into a deterministic [`CompiledFunction`].
+    pub fn compile_functions(
+        &self,
+        salt: &str,
+        secret_versions: &BTreeMap<String, i32>,
+        identity_of: impl Fn(&str, &str) -> String,
+    ) -> Vec<CompiledFunction> {
+        let owners = self.route_owners();
+        let mut out = Vec::with_capacity(self.spec.functions.len());
+        for (name, func) in &self.spec.functions {
+            let mut env = func.env.clone();
+            let mut secrets = self.spec.secrets.clone();
+            let mut derived = BTreeMap::new();
+            let mut uses = Vec::new();
+            let mut databases = Vec::new();
+
+            // Non-bucket dependencies become mTLS upstreams. Databases additionally get
+            // direct Postgres/Redis WIT host bindings with derived database passwords.
+            let non_bucket = Uses(
+                func.uses
+                    .0
+                    .iter()
+                    .filter(|u| !self.spec.buckets.contains_key(&u.name))
+                    .cloned()
+                    .collect(),
+            );
+            for (dep, local_port) in non_bucket.ports() {
+                let dep_identity = identity_of(&self.spec.environment, dep);
+                let db_target = self
+                    .spec
+                    .databases
+                    .get(dep)
+                    .map(|db| (dep, db.engine))
+                    .or_else(|| {
+                        self.read_replica_primary(dep)
+                            .and_then(|p| self.spec.databases.get(p).map(|db| (p, db.engine)))
+                    })
+                    .or_else(|| {
+                        self.pooler_primary(dep)
+                            .and_then(|p| self.spec.databases.get(p).map(|db| (p, db.engine)))
+                    });
+                if let Some((primary_db, engine)) = db_target {
+                    let prefix = env_prefix(dep);
+                    let secret_name = format!("FYRTAL_DB_PASSWORD_{prefix}");
+                    derived.insert(
+                        secret_name.clone(),
+                        Derived::DatabasePassword { database: primary_db.to_string() },
+                    );
+                    if !secrets.iter().any(|s| s == &secret_name) {
+                        secrets.push(secret_name.clone());
+                    }
+                    let (user, database) = match engine {
+                        Engine::Postgres => (DATABASE_USER.to_string(), DATABASE_NAME.to_string()),
+                        Engine::Redis => (String::new(), String::new()),
+                    };
+                    databases.push(crate::func::DatabaseBinding {
+                        name: dep.to_string(),
+                        engine: engine.as_str().to_string(),
+                        identity: dep_identity.clone(),
+                        password_secret: secret_name,
+                        user,
+                        database,
+                    });
+                } else {
+                    let prefix = env_prefix(dep);
+                    let addr = format!("localhost:{local_port}");
+                    env.entry(format!("{prefix}_ADDR")).or_insert_with(|| addr.clone());
+                    env.entry(format!("{prefix}_URL")).or_insert_with(|| format!("http://{addr}"));
+                }
+                uses.push(pod::Upstream {
+                    name: dep.to_string(),
+                    identity: dep_identity,
+                    local_port,
+                });
+            }
+
+            // S3 bucket dependencies inject the exact same `AWS_*` / `<BUCKET>_*` env vars & secrets as pods.
+            let used_buckets: Vec<(&str, &Bucket)> = func
+                .uses
+                .names()
+                .filter_map(|u| self.spec.buckets.get(u).map(|b| (u.as_str(), b)))
+                .collect();
+            let single_bucket = used_buckets.len() == 1;
+            for (bname, b) in used_buckets {
+                let prefix = env_prefix(bname);
+                if b.is_external() {
+                    if let Some(ep) = &b.endpoint {
+                        env.entry(format!("{prefix}_ENDPOINT")).or_insert_with(|| ep.clone());
+                        if single_bucket {
+                            env.entry("AWS_ENDPOINT_URL_S3".into()).or_insert_with(|| ep.clone());
+                        }
+                    }
+                    if let Some(bn) = &b.bucket {
+                        env.entry(format!("{prefix}_BUCKET")).or_insert_with(|| bn.clone());
+                        if single_bucket {
+                            env.entry("S3_BUCKET".into()).or_insert_with(|| bn.clone());
+                        }
+                    }
+                    let region = b.region.clone().unwrap_or_else(|| "auto".into());
+                    env.entry(format!("{prefix}_REGION")).or_insert_with(|| region.clone());
+                    if single_bucket {
+                        env.entry("AWS_REGION".into()).or_insert_with(|| region.clone());
+                    }
+                    if let Some(ak) = &b.access_key_secret {
+                        if !secrets.iter().any(|s| s == ak) {
+                            secrets.push(ak.clone());
+                        }
+                        for var in [
+                            format!("{prefix}_ACCESS_KEY_ID"),
+                            if single_bucket { "AWS_ACCESS_KEY_ID".into() } else { String::new() },
+                        ] {
+                            if !var.is_empty() && !env.contains_key(&var) {
+                                derived.insert(var.clone(), Derived::SecretAlias { secret: ak.clone() });
+                                if !secrets.iter().any(|s| s == &var) {
+                                    secrets.push(var);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sk) = &b.secret_key_secret {
+                        if !secrets.iter().any(|s| s == sk) {
+                            secrets.push(sk.clone());
+                        }
+                        for var in [
+                            format!("{prefix}_SECRET_ACCESS_KEY"),
+                            if single_bucket { "AWS_SECRET_ACCESS_KEY".into() } else { String::new() },
+                        ] {
+                            if !var.is_empty() && !env.contains_key(&var) {
+                                derived.insert(var.clone(), Derived::SecretAlias { secret: sk.clone() });
+                                if !secrets.iter().any(|s| s == &var) {
+                                    secrets.push(var);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (var, kind) in [
+                        (format!("{prefix}_ENDPOINT"), Derived::BucketEndpoint { bucket: bname.into() }),
+                        (format!("{prefix}_BUCKET"), Derived::BucketName { bucket: bname.into() }),
+                        (format!("{prefix}_REGION"), Derived::BucketRegion { bucket: bname.into() }),
+                        (format!("{prefix}_ACCESS_KEY_ID"), Derived::BucketAccessKey { bucket: bname.into() }),
+                        (format!("{prefix}_SECRET_ACCESS_KEY"), Derived::BucketSecretKey { bucket: bname.into() }),
+                    ] {
+                        if !env.contains_key(&var) {
+                            derived.insert(var.clone(), kind);
+                            if !secrets.iter().any(|s| s == &var) {
+                                secrets.push(var);
+                            }
+                        }
+                    }
+                    if single_bucket {
+                        for (var, kind) in [
+                            ("AWS_ENDPOINT_URL_S3".to_string(), Derived::BucketEndpoint { bucket: bname.into() }),
+                            ("S3_BUCKET".to_string(), Derived::BucketName { bucket: bname.into() }),
+                            ("AWS_REGION".to_string(), Derived::BucketRegion { bucket: bname.into() }),
+                            ("AWS_ACCESS_KEY_ID".to_string(), Derived::BucketAccessKey { bucket: bname.into() }),
+                            ("AWS_SECRET_ACCESS_KEY".to_string(), Derived::BucketSecretKey { bucket: bname.into() }),
+                        ] {
+                            if !env.contains_key(&var) {
+                                derived.insert(var.clone(), kind);
+                                if !secrets.iter().any(|s| s == &var) {
+                                    secrets.push(var);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut routes = Vec::new();
+            let mut owns_route = false;
+            for (hostname, owner) in &owners {
+                if owner != name {
+                    continue;
+                }
+                owns_route = true;
+                if let Some(paths) = self.spec.routes.get(hostname) {
+                    for (path, target) in paths {
+                        let target_h2c = self.spec.services.get(target).is_some_and(|s| s.protocol.is_h2c());
+                        routes.push(pod::PublicRoute {
+                            hostname: hostname.clone(),
+                            path: path.clone(),
+                            service: target.clone(),
+                            identity: identity_of(&self.spec.environment, target),
+                            h2c: target_h2c,
+                        });
+                    }
+                }
+            }
+
+            let max_memory_mb = parse_size_mb(&func.max_memory).unwrap_or(crate::func::DEFAULT_FUNCTION_MEMORY_MB);
+            let mut hash_input = format!(
+                "{salt}|fn|{name}|{}|{}|{}|{}|{}|{}",
+                self.spec.environment,
+                func.image,
+                max_memory_mb,
+                func.timeout_ms,
+                func.max_concurrency,
+                func.is_public() || owns_route
+            );
+            for (k, v) in &env {
+                hash_input.push_str(&format!("|e:{k}={v}"));
+            }
+            for e in &func.egress {
+                hash_input.push_str(&format!("|g:{e}"));
+            }
+            for u in &uses {
+                hash_input.push_str(&format!("|u:{}:{}", u.name, u.local_port));
+            }
+            for db in &databases {
+                hash_input.push_str(&format!("|db:{}:{}", db.name, db.engine));
+            }
+            if let Some(sched) = &func.schedule {
+                hash_input.push_str(&format!("|sched:{sched}"));
+            }
+            for sname in &secrets {
+                let ver = secret_versions.get(sname).copied().unwrap_or(0);
+                hash_input.push_str(&format!("|s:{sname}@{ver}"));
+            }
+            let h = fnv1a(hash_input.as_bytes());
+            let prefix: String = name.chars().take(26).collect();
+            let id = format!("fn-{}-{:010x}", prefix.trim_end_matches('-'), h & 0xff_ffff_ffff);
+
+            out.push(CompiledFunction {
+                spec: crate::func::FunctionSpec {
+                    id,
+                    project: self.metadata.name.clone(),
+                    name: name.clone(),
+                    environment: self.spec.environment.clone(),
+                    image: func.image.clone(),
+                    env,
+                    secrets,
+                    max_memory_mb,
+                    timeout_ms: func.timeout_ms,
+                    max_concurrency: func.max_concurrency,
+                    egress: func.egress.clone(),
+                    public: func.is_public() || owns_route,
+                    routes,
+                    identity: identity_of(&self.spec.environment, name),
+                    uses,
+                    databases,
+                    schedule: func.schedule.clone(),
+                },
+                derived,
+            });
         }
         out
     }
@@ -3010,6 +3372,7 @@ fn check_name(p: &mut Vec<String>, what: &str, name: &str, max: usize) {
 fn check_image(p: &mut Vec<String>, at: &str, image: &str) {
     if image.is_empty()
         || image.starts_with('-')
+        || image.contains("://")
         || image.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         p.push(format!("{at}.image {image:?} is not a valid image reference"));
@@ -3149,6 +3512,47 @@ fn check_uses(p: &mut Vec<String>, at: &str, own: &str, uses: &Uses, targets: &[
                 "{at}.port {own_port} is in the range dependencies are given by default; name a port for each entry of {at}.uses"
             ));
         }
+    }
+}
+
+fn check_egress_origin(p: &mut Vec<String>, at: &str, origin: &str) {
+    let Some(rest) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else {
+        p.push(format!("{at}.egress {origin:?} must start with https:// or http://"));
+        return;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') || rest.contains('*') {
+        p.push(format!(
+            "{at}.egress {origin:?} must be an origin like \"https://api.stripe.com\" without path, credentials or wildcards"
+        ));
+        return;
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, port_str)) => match port_str.parse::<u16>() {
+            Ok(0) | Err(_) => {
+                p.push(format!("{at}.egress {origin:?} has an invalid port"));
+                return;
+            }
+            Ok(port) => (h, Some(port)),
+        },
+        None => (rest, None),
+    };
+    let _ = port;
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok() {
+        p.push(format!("{at}.egress {origin:?} must name a public hostname, not localhost or an IP address"));
+        return;
+    }
+    let lower = host.to_ascii_lowercase();
+    let ok = lower.len() <= 253
+        && lower.contains('.')
+        && lower.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    if !ok {
+        p.push(format!("{at}.egress {origin:?} does not contain a valid hostname"));
     }
 }
 
@@ -4306,5 +4710,124 @@ spec:
         // Rejects pooler on Redis and rejects colliding service name `main-pooler`.
         assert!(errors(&yaml.replace("engine: postgres", "engine: redis")).iter().any(|e| e.contains("pooler is for PostgreSQL")));
         assert!(errors(&yaml.replace("api:", "main-pooler:")).iter().any(|e| e.contains("reserved for the connection pooler")));
+    }
+
+    #[test]
+    fn functions_parse_validate_and_compile() {
+        let yaml = r#"
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: eu-de-1
+  secrets: [STRIPE_SECRET, R2_KEY, R2_SECRET]
+  routes:
+    shop.example.com:
+      /: web
+      /hooks: webhooks
+  buckets:
+    uploads:
+      endpoint: https://acct.r2.cloudflarestorage.com
+      bucket: shop-uploads
+      accessKeySecret: R2_KEY
+      secretKeySecret: R2_SECRET
+  services:
+    web:
+      image: ghcr.io/acme/web:1.0
+      port: 3000
+      uses: [webhooks]
+    api:
+      image: ghcr.io/acme/api:1.0
+      port: 8080
+  functions:
+    webhooks:
+      image: ghcr.io/acme/webhooks:1.2
+      uses: [api, uploads]
+      egress:
+        - "https://api.stripe.com"
+      env:
+        MODE: "live"
+      maxMemory: 64Mi
+      timeoutMs: 3000
+      maxConcurrency: 32
+"#;
+        let app = Application::parse(yaml).expect("valid function spec");
+        assert_eq!(app.spec.functions.len(), 1);
+        // Functions reserve 0 vCPU / 0 MiB idle.
+        assert_eq!(app.reservation().memory_mb, 256);
+
+        let compiled = app.compile_functions("proj-salt", &BTreeMap::new(), |e, s| {
+            format!("{s}.{e}.p.fyrtal.internal")
+        });
+        assert_eq!(compiled.len(), 1);
+        let f = &compiled[0];
+        assert!(f.spec.id.starts_with("fn-webhooks-"));
+        assert_eq!(f.spec.max_memory_mb, 64);
+        assert_eq!(f.spec.timeout_ms, 3000);
+        assert_eq!(f.spec.uses.len(), 1);
+        assert_eq!(f.spec.uses[0].name, "api");
+        assert_eq!(f.spec.env.get("API_URL").map(String::as_str), Some("http://localhost:10000"));
+        assert_eq!(
+            f.spec.env.get("AWS_ENDPOINT_URL_S3").map(String::as_str),
+            Some("https://acct.r2.cloudflarestorage.com")
+        );
+        assert!(f.derived.contains_key("AWS_ACCESS_KEY_ID"));
+
+        // Function-only spec is valid and reserves zero CPU/RAM.
+        let fn_only = r#"
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: hooks
+spec:
+  zone: eu-de-1
+  functions:
+    ping:
+      image: ghcr.io/acme/ping:1.0
+      public: true
+"#;
+        let app2 = Application::parse(fn_only).expect("function-only spec valid");
+        assert_eq!(app2.reservation().cpu, 0.0);
+        assert_eq!(app2.reservation().memory_mb, 0);
+
+        // Direct database bindings + cron schedules validate and compile cleanly.
+        let with_db_and_cron = r#"
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: hooks
+spec:
+  zone: eu-de-1
+  databases:
+    main:
+      engine: postgres
+      storage: 10Gi
+    cache:
+      engine: redis
+      storage: 2Gi
+  functions:
+    sync:
+      image: ghcr.io/acme/sync:1.0
+      uses: [main, cache]
+      schedule: "*/5 * * * *"
+"#;
+        let app3 = Application::parse(with_db_and_cron).expect("function with DB uses + schedule valid");
+        let compiled3 = app3.compile_functions("salt", &BTreeMap::new(), |e, s| format!("{s}.{e}.p.fyrtal.internal"));
+        assert_eq!(compiled3.len(), 1);
+        assert_eq!(compiled3[0].spec.databases.len(), 2);
+        assert_eq!(compiled3[0].spec.databases[0].engine, "postgres");
+        assert_eq!(compiled3[0].spec.databases[1].engine, "redis");
+        assert_eq!(compiled3[0].spec.schedule.as_deref(), Some("*/5 * * * *"));
+        assert!(compiled3[0].derived.contains_key("FYRTAL_DB_PASSWORD_MAIN"));
+        assert!(compiled3[0].derived.contains_key("FYRTAL_DB_PASSWORD_CACHE"));
+
+        // Validation catches bad egress, memory out of range, and invalid cron schedule.
+        assert!(errors(&yaml.replace("https://api.stripe.com", "https://127.0.0.1")).iter().any(|e| e.contains("egress")));
+        assert!(errors(&yaml.replace("https://api.stripe.com", "https://*.stripe.com")).iter().any(|e| e.contains("egress")));
+        assert!(errors(&yaml.replace("ghcr.io/acme/webhooks:1.2", "file:///etc/passwd")).iter().any(|e| e.contains("image")));
+        assert!(errors(&yaml.replace("64Mi", "512Mi")).iter().any(|e| e.contains("maxMemory")));
+        assert!(errors(&yaml.replace("timeoutMs: 3000", "timeoutMs: 99999")).iter().any(|e| e.contains("timeoutMs")));
+        assert!(errors(&with_db_and_cron.replace("*/5 * * * *", "not-a-cron")).iter().any(|e| e.contains("schedule")));
     }
 }

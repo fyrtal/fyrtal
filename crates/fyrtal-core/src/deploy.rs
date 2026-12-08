@@ -511,6 +511,28 @@ pub(crate) async fn sync_hostnames(
             wanted.push((hostname, service.clone(), "default"));
         }
     }
+    for (func_name, func) in &app.spec.functions {
+        if let Some(host) = &func.host {
+            check_custom_host(host, &format!("functions.{func_name}.host"))?;
+            wanted.push((host.clone(), func_name.clone(), "custom"));
+        }
+        if func.public {
+            let domain = state.apps_domain.as_deref().ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("functions.{func_name}.public needs a domain for default hostnames, and this installation has none; set functions.{func_name}.host instead"),
+                )
+            })?;
+            let hostname = default_hostname(func_name, &label, domain);
+            if hostname.split('.').next().is_some_and(|label| label.len() > 63) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("the default hostname {hostname} is too long; shorten the function or project name, or set host"),
+                ));
+            }
+            wanted.push((hostname, func_name.clone(), "default"));
+        }
+    }
     for (hostname, service) in route_owners {
         check_custom_host(&hostname, &format!("routes.{hostname}"))?;
         wanted.push((hostname, service, "custom"));
@@ -991,6 +1013,109 @@ pub async fn start_deploy(
         created.append(&mut names_here);
     }
 
+    // Serverless Wasm functions: compile, diff against active functions, and plan placements.
+    // Clean up any leftover planned functions from an earlier failed deploy first.
+    sqlx::query("DELETE FROM functions WHERE project_id = $1 AND state IN ('planned', 'starting')")
+        .bind(project.id)
+        .execute(&mut **tx)
+        .await?;
+    let existing_fns: Vec<(String, String, Uuid)> = sqlx::query(
+        "SELECT id, name, host_id FROM functions WHERE project_id = $1 AND state = 'active'",
+    )
+    .bind(project.id)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|r| (r.get("id"), r.get("name"), r.get("host_id")))
+    .collect();
+
+    let project_label = project.id.simple().to_string();
+    let fn_identity_of = |environment: &str, svc: &str| fyrtal_pki::service_identity(&project_label, environment, svc);
+    let compiled_fns = app.compile_functions(&salt, &versions, fn_identity_of);
+
+    let mut fn_hosts_used: Vec<String> = Vec::new();
+    let mut kept_fn_ids: HashSet<String> = HashSet::new();
+    if !compiled_fns.is_empty() {
+        // Prefer every active compute host in the zone advertising `wasm = true`; fall back
+        // to `primary_host_id` so single-host/dev setups work without extra host flags.
+        let mut target_hosts: Vec<(Uuid, String, String)> = sqlx::query(
+            "SELECT id, name, pod_prefix FROM hosts
+             WHERE zone = $1 AND role = 'compute' AND state = 'active' AND wasm = true
+             ORDER BY name",
+        )
+        .bind(&app.spec.zone)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .map(|r| (r.get("id"), r.get("name"), r.get("pod_prefix")))
+        .collect();
+        if target_hosts.is_empty() {
+            let row = sqlx::query("SELECT id, name, pod_prefix FROM hosts WHERE id = $1")
+                .bind(primary_host_id)
+                .fetch_one(&mut **tx)
+                .await?;
+            target_hosts.push((row.get("id"), row.get("name"), row.get("pod_prefix")));
+        }
+
+        let existing_fn_ids: HashSet<String> = existing_fns.iter().map(|(id, _, _)| id.clone()).collect();
+        let multi_host = target_hosts.len() > 1;
+        for (hid, hname, prefix_text) in &target_hosts {
+            fn_hosts_used.push(hname.clone());
+            let prefix = schedule::parse_prefix(prefix_text)
+                .map_err(|m| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, m))?;
+            let service_address = fyrtal_spec::func::wasm_host_address(prefix).to_string();
+            for cf in &compiled_fns {
+                let row_id = if multi_host {
+                    format!("{}-{}", cf.spec.id, &hid.simple().to_string()[..6])
+                } else {
+                    cf.spec.id.clone()
+                };
+                if existing_fn_ids.contains(&row_id) {
+                    kept_fn_ids.insert(row_id.clone());
+                    sqlx::query("UPDATE functions SET revision = $2, leaving = false, state = 'active' WHERE id = $1")
+                        .bind(&row_id)
+                        .bind(revision)
+                        .execute(&mut **tx)
+                        .await?;
+                } else {
+                    let mut spec = cf.spec.clone();
+                    spec.id = row_id.clone();
+                    let spec_json = serde_json::to_value(&spec).expect("function spec serializes");
+                    let derived_json = serde_json::to_value(&cf.derived).expect("derived secrets serialize");
+                    sqlx::query(
+                        "INSERT INTO functions (id, project_id, host_id, name, revision, service_address, spec, derived, state, leaving, deploy_id)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'planned', false, $9)",
+                    )
+                    .bind(&row_id)
+                    .bind(project.id)
+                    .bind(hid)
+                    .bind(&cf.spec.name)
+                    .bind(revision)
+                    .bind(&service_address)
+                    .bind(spec_json)
+                    .bind(derived_json)
+                    .bind(deploy)
+                    .execute(&mut **tx)
+                    .await?;
+                    if !created.contains(&cf.spec.name) {
+                        created.push(cf.spec.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    for (id, fn_name, _) in &existing_fns {
+        if !kept_fn_ids.contains(id) {
+            sqlx::query("UPDATE functions SET leaving = true WHERE id = $1")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            if !removed.contains(fn_name) {
+                removed.push(fn_name.clone());
+            }
+        }
+    }
+
     sqlx::query(
         "UPDATE projects SET host_id = $2, revision = $3, cpu = $4, memory_mb = $5, volume_mb = $6, placement = $7 WHERE id = $1",
     )
@@ -1009,6 +1134,7 @@ pub async fn start_deploy(
         .flatten()
         .chain(pod_hosts.values())
         .filter_map(|hid| host_map.get(hid).map(|h| h.name.clone()))
+        .chain(fn_hosts_used)
         .collect();
     if used_host_names.is_empty() {
         used_host_names.push(primary_host.name.clone());
@@ -1016,7 +1142,7 @@ pub async fn start_deploy(
     used_host_names.sort();
     used_host_names.dedup();
 
-    let kept = existing.len() - removed.len();
+    let kept = kept_ids.len() + kept_fn_ids.len();
     Ok(Placement {
         deploy,
         host: primary_host.name.clone(),

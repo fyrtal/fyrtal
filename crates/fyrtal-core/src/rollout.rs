@@ -241,6 +241,88 @@ async fn advance(tx: &mut Tx<'_>, state: &AppState, mut d: Deploy) -> anyhow::Re
                         Step::Done => {}
                     }
                 }
+                enter(tx, &mut d, "functions").await?;
+            }
+            "functions" => {
+                // New functions are loaded by their hosts before anything is switched to them: a
+                // host that cannot pull, compile or serve one fails the deploy, and what is
+                // serving stays where it is.
+                let planned = sqlx::query("SELECT 1 FROM functions WHERE deploy_id = $1 AND state = 'planned' LIMIT 1")
+                    .bind(d.id)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .is_some();
+                if planned {
+                    db::bump_for_project(tx, d.project).await?;
+                    sqlx::query(
+                        "UPDATE functions f SET state = 'starting', status = NULL, status_at = NULL, ready_gen = h.generation
+                         FROM hosts h WHERE h.id = f.host_id AND f.deploy_id = $1 AND f.state = 'planned'",
+                    )
+                    .bind(d.id)
+                    .execute(&mut **tx)
+                    .await?;
+                    step(tx, d.id, "loading functions").await?;
+                    event(tx, d.id, "hosts are loading the new serverless functions").await?;
+                    return Ok(());
+                }
+                let starting = sqlx::query(
+                    "SELECT f.name, h.name AS host, f.status->>'phase' AS phase, f.status->>'error' AS error,
+                            COALESCE((f.status->>'generation')::bigint >= f.ready_gen, false) AS fresh
+                     FROM functions f JOIN hosts h ON h.id = f.host_id
+                     WHERE f.deploy_id = $1 AND f.state = 'starting' ORDER BY f.name, h.name",
+                )
+                .bind(d.id)
+                .fetch_all(&mut **tx)
+                .await?;
+                let reported = |r: &sqlx::postgres::PgRow, phase: &str| {
+                    r.get::<bool, _>("fresh") && r.get::<Option<String>, _>("phase").as_deref() == Some(phase)
+                };
+                if let Some(failed) = starting.iter().find(|r| reported(r, "failed")) {
+                    let why = format!(
+                        "function {} could not be loaded on host {}: {}; what was serving is unchanged",
+                        failed.get::<String, _>("name"),
+                        failed.get::<String, _>("host"),
+                        failed.get::<Option<String>, _>("error").unwrap_or_default()
+                    );
+                    return finish(tx, state, &d, "failed", &why).await;
+                }
+                if let Some(slow) = starting.iter().find(|r| !reported(r, "running")) {
+                    if d.in_phase_secs > timeout {
+                        let why = format!(
+                            "function {} was not loaded on host {} within {timeout:.0} seconds; what was serving is unchanged",
+                            slow.get::<String, _>("name"),
+                            slow.get::<String, _>("host")
+                        );
+                        return finish(tx, state, &d, "failed", &why).await;
+                    }
+                    return Ok(());
+                }
+                let activated = sqlx::query(
+                    "UPDATE functions SET state = 'active' WHERE deploy_id = $1 AND state = 'starting'",
+                )
+                .bind(d.id)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+                if activated > 0 {
+                    // Remove superseded revisions of the same function names so fyrtal-wasm swaps
+                    // atomically in one desired-state snapshot.
+                    sqlx::query(
+                        "DELETE FROM functions WHERE project_id = $1 AND leaving
+                           AND name IN (SELECT name FROM functions WHERE deploy_id = $2 AND state = 'active')",
+                    )
+                    .bind(d.project)
+                    .bind(d.id)
+                    .execute(&mut **tx)
+                    .await?;
+                    event(
+                        tx,
+                        d.id,
+                        &format!("activated {activated} serverless {}", if activated == 1 { "function" } else { "functions" }),
+                    )
+                    .await?;
+                    db::bump_for_project(tx, d.project).await?;
+                }
                 enter(tx, &mut d, "cleanup").await?;
             }
             "cleanup" => {
@@ -255,6 +337,24 @@ async fn advance(tx: &mut Tx<'_>, state: &AppState, mut d: Deploy) -> anyhow::Re
                 if drained > 0 {
                     event(tx, d.id, &format!("{drained} pods that are no longer in the spec stop taking connections")).await?;
                     db::bump_for_project(tx, d.project).await?;
+                }
+                let removed_fns: i64 = sqlx::query("SELECT count(*) FROM functions WHERE project_id = $1 AND leaving")
+                    .bind(d.project)
+                    .fetch_one(&mut **tx)
+                    .await?
+                    .get(0);
+                if removed_fns > 0 {
+                    db::bump_for_project(tx, d.project).await?;
+                    sqlx::query("DELETE FROM functions WHERE project_id = $1 AND leaving")
+                        .bind(d.project)
+                        .execute(&mut **tx)
+                        .await?;
+                    event(
+                        tx,
+                        d.id,
+                        &format!("removed {removed_fns} serverless {}", if removed_fns == 1 { "function" } else { "functions" }),
+                    )
+                    .await?;
                 }
                 let draining: i64 = sqlx::query("SELECT count(*) FROM pods WHERE project_id = $1 AND state = 'draining'")
                     .bind(d.project)
@@ -638,12 +738,20 @@ pub async fn end(tx: &mut Tx<'_>, state: &AppState, deploy: i64, project: Uuid, 
             .bind(deploy)
             .execute(&mut **tx)
             .await?;
+        sqlx::query("DELETE FROM functions WHERE deploy_id = $1 AND state IN ('planned', 'starting')")
+            .bind(deploy)
+            .execute(&mut **tx)
+            .await?;
         // Bring back any database pod that was stopped for this deploy, and clear leaving flags.
         sqlx::query("UPDATE pods SET state = 'active', leaving = false, state_at = now() WHERE project_id = $1 AND state = 'replaced'")
             .bind(project)
             .execute(&mut **tx)
             .await?;
         sqlx::query("UPDATE pods SET leaving = false WHERE project_id = $1 AND state = 'active'")
+            .bind(project)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE functions SET leaving = false WHERE project_id = $1 AND state = 'active'")
             .bind(project)
             .execute(&mut **tx)
             .await?;

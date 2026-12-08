@@ -592,6 +592,30 @@ const SCHEMA: &[&str] = &[
         created_at   timestamptz NOT NULL DEFAULT now()
     )",
     "CREATE INDEX IF NOT EXISTS pending_approvals_project ON pending_approvals (project_id, state, created_at DESC)",
+    // Serverless Wasm functions (fyrtal-wasm): compute hosts advertise `wasm = true` when
+    // the fyrtal-wasm runtime is active; each deployed function shares the host's ::f000:1 address.
+    "ALTER TABLE hosts ADD COLUMN IF NOT EXISTS wasm boolean NOT NULL DEFAULT false",
+    "CREATE TABLE IF NOT EXISTS functions (
+        id              text PRIMARY KEY,
+        project_id      uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        host_id         uuid NOT NULL REFERENCES hosts(id),
+        name            text NOT NULL,
+        revision        int NOT NULL,
+        service_address text NOT NULL,
+        spec            jsonb NOT NULL,
+        derived         jsonb NOT NULL DEFAULT '{}',
+        state           text NOT NULL DEFAULT 'active',
+        leaving         boolean NOT NULL DEFAULT false,
+        deploy_id       bigint,
+        status          jsonb,
+        status_at       timestamptz,
+        created_at      timestamptz NOT NULL DEFAULT now()
+    )",
+    // A function a deploy is bringing up is `starting`: its host loads it without serving it,
+    // and `ready_gen` is the host generation from which a status report speaks about that load.
+    "ALTER TABLE functions ADD COLUMN IF NOT EXISTS ready_gen bigint",
+    "CREATE INDEX IF NOT EXISTS functions_host_state ON functions (host_id, state)",
+    "CREATE INDEX IF NOT EXISTS functions_project_state ON functions (project_id, state)",
 ];
 
 pub async fn migrate(pool: &PgPool) -> Result<()> {
@@ -810,10 +834,17 @@ pub async fn hosts_with_reservations(
 /// changed, and, when the project is reachable from the internet, every edge
 /// that its routes may have changed.
 pub async fn bump_for_project(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE hosts SET generation = generation + 1 WHERE id IN (SELECT host_id FROM pods WHERE project_id = $1)")
-        .bind(project)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "UPDATE hosts SET generation = generation + 1
+         WHERE id IN (
+             SELECT host_id FROM pods WHERE project_id = $1
+             UNION
+             SELECT host_id FROM functions WHERE project_id = $1
+         )",
+    )
+    .bind(project)
+    .execute(&mut **tx)
+    .await?;
     let public = sqlx::query("SELECT 1 FROM hostnames WHERE project_id = $1 LIMIT 1")
         .bind(project)
         .fetch_optional(&mut **tx)

@@ -1,6 +1,21 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+default-members = [
+    "crates/fyrtal-acme",
+    "crates/fyrtal-agent",
+    "crates/fyrtal-cli",
+    "crates/fyrtal-cloud",
+    "crates/fyrtal-control",
+    "crates/fyrtal-core",
+    "crates/fyrtal-dbtool",
+    "crates/fyrtal-edge",
+    "crates/fyrtal-import",
+    "crates/fyrtal-pki",
+    "crates/fyrtal-seal",
+    "crates/fyrtal-spec",
+    "crates/fyrtal-supervisor",
+]
 
 [workspace.package]
 version = "0.1.0"
