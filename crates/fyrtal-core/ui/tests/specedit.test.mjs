@@ -1942,6 +1942,8 @@ test('addDatabase takes an engine, and only one it knows', () => {
   const text = 'apiVersion: fyrtal/v1alpha1\nkind: Application\nmetadata:\n  name: p\nspec:\n  zone: z\n';
   const out = addDatabase(text, 'cache', { storage: '1Gi', engine: 'redis' });
   assert.match(out, /databases:\n    cache:\n      engine: redis\n      storage: "?1Gi"?\n/);
+  const sq = addDatabase(text, 'notes', { storage: '200Mi', engine: 'sqlite' });
+  assert.match(sq, /databases:\n    notes:\n      engine: sqlite\n      storage: "?200Mi"?\n/);
   assert.throws(() => addDatabase(text, 'x', { storage: '1Gi', engine: 'mysql' }), /engine must be/);
 });
 

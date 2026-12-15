@@ -1203,7 +1203,7 @@ export function addDatabase(text, name, opts) {
   const o = opts || {};
   const storage = requireText(o.storage, 'storage');
   const engine = o.engine === undefined || o.engine === null ? 'postgres' : o.engine;
-  if (engine !== 'postgres' && engine !== 'redis') throw new Error('engine must be "postgres" or "redis"');
+  if (engine !== 'postgres' && engine !== 'redis' && engine !== 'sqlite') throw new Error('engine must be "postgres", "redis" or "sqlite"');
   const fields = [['engine', engine]];
   const version = optionalText(o.version, 'version');
   // `version` is a string in the schema: "17" must not become the number 17.

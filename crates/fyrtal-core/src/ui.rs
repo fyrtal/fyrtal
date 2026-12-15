@@ -14,6 +14,8 @@ use crate::api::AppState;
 const INDEX: &str = include_str!("../ui/index.html");
 const APP: &str = include_str!("../ui/app.js");
 const STYLE: &str = include_str!("../ui/style.css");
+/// Applies the chosen theme before the page is drawn.
+const THEME: &str = include_str!("../ui/theme.js");
 /// Edits a spec's text in place, for changes made on the map.
 const SPEC_EDIT: &str = include_str!("../ui/specedit.js");
 
@@ -94,6 +96,7 @@ pub fn routes() -> Router<AppState> {
         .route("/touch-icon.png", get(|| async { image(TOUCH_ICON) }))
         .route("/app.js", get(|| async { file("text/javascript; charset=utf-8", APP) }))
         .route("/style.css", get(|| async { file("text/css; charset=utf-8", STYLE) }))
+        .route("/theme.js", get(|| async { file("text/javascript; charset=utf-8", THEME) }))
         .route("/specedit.js", get(|| async { file("text/javascript; charset=utf-8", SPEC_EDIT) }))
         .route("/vendor/xterm.js", get(|| async { file("text/javascript; charset=utf-8", TERMINAL) }))
         .route("/vendor/addon-fit.js", get(|| async { file("text/javascript; charset=utf-8", TERMINAL_FIT) }))

@@ -12,6 +12,19 @@ const session = { token: sessionStorage.getItem(TOKEN_KEY), me: null };
 let stopView = () => {};
 let renderSeq = 0;
 
+// Light unless the person chose dark. `theme.js` has already put the choice on the
+// page before it was drawn; here it is only changed.
+const THEME_KEY = 'fyrtal-theme';
+const THEME_EVENT = 'fyrtal-theme';
+const isDark = () => document.documentElement.classList.contains('dark');
+function setTheme(dark) {
+  document.documentElement.classList.toggle('dark', dark);
+  try { localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light'); } catch { /* not kept */ }
+  const bar = document.querySelector('meta[name="theme-color"]');
+  if (bar) bar.content = dark ? '#0a0a0a' : '#ffffff';
+  document.dispatchEvent(new Event(THEME_EVENT));
+}
+
 function safeDecode(text) {
   try { return decodeURIComponent(text); } catch { return text; }
 }
@@ -58,6 +71,99 @@ function append(el, children) {
     if (child === null || child === undefined || child === false) continue;
     el.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
+}
+
+// The sidebar: how wide the person made it, and whether they folded it down to its
+// icons. Kept in the browser, and put on every shell that is drawn.
+const SIDEBAR_KEY = 'fyrtal-sidebar';
+const SIDEBAR = { min: 200, max: 420, fold: 120 };
+const sidebar = { width: 256, collapsed: false };
+try {
+  const kept = JSON.parse(localStorage.getItem(SIDEBAR_KEY)) || {};
+  if (Number.isFinite(kept.width)) sidebar.width = Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, kept.width));
+  sidebar.collapsed = kept.collapsed === true;
+} catch { /* the defaults do */ }
+const narrowScreen = () => matchMedia('(max-width: 860px)').matches;
+function applySidebar(el, keep) {
+  el.style.setProperty('--sidebar-w', `${sidebar.width}px`);
+  el.classList.toggle('sidebar-collapsed', sidebar.collapsed);
+  const toggle = el.querySelector('.sidebar-toggle');
+  if (toggle) toggle.setAttribute('aria-expanded', sidebar.collapsed ? 'false' : 'true');
+  if (keep) { try { localStorage.setItem(SIDEBAR_KEY, JSON.stringify(sidebar)); } catch { /* not kept */ } }
+}
+// Folds the sidebar or opens it again. On a narrow screen, where it lies over the
+// page instead, brings it out or puts it away.
+function toggleSidebar() {
+  const el = document.querySelector('.shell');
+  if (!el) return;
+  if (narrowScreen()) { el.classList.toggle('sidebar-open'); return; }
+  sidebar.collapsed = !sidebar.collapsed;
+  applySidebar(el, true);
+}
+// The sidebar's right edge: dragged, it sets the width, and folds the sidebar when
+// pulled most of the way in; clicked, it folds or opens it.
+function sidebarRail() {
+  const rail = h('div', { class: 'sidebar-rail', title: 'Drag to resize · click to fold (⌘B)' });
+  rail.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    const el = rail.closest('.shell');
+    event.preventDefault();
+    rail.setPointerCapture(event.pointerId);
+    const from = event.clientX;
+    let moved = false;
+    const move = (e) => {
+      if (!moved && Math.abs(e.clientX - from) < 4) return;
+      moved = true;
+      el.classList.add('sidebar-resizing');
+      sidebar.collapsed = e.clientX < SIDEBAR.fold;
+      if (!sidebar.collapsed) sidebar.width = Math.round(Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, e.clientX)));
+      applySidebar(el, false);
+    };
+    const done = (e) => {
+      rail.removeEventListener('pointermove', move);
+      rail.removeEventListener('pointerup', done);
+      rail.removeEventListener('pointercancel', done);
+      el.classList.remove('sidebar-resizing');
+      const cancelled = e.type === 'pointercancel';
+      if (!moved && !cancelled) sidebar.collapsed = !sidebar.collapsed;
+      if (moved || !cancelled) applySidebar(el, true);
+    };
+    rail.addEventListener('pointermove', move);
+    rail.addEventListener('pointerup', done);
+    rail.addEventListener('pointercancel', done);
+  });
+  return rail;
+}
+document.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'b') {
+    if (!document.querySelector('.shell')) return;
+    event.preventDefault();
+    toggleSidebar();
+  }
+});
+
+// What a database's engine is called. For SQLite the version is that of libSQL's server.
+const ENGINE_NAMES = { postgres: 'PostgreSQL', redis: 'Redis', sqlite: 'libSQL server' };
+
+// Line icons, drawn on a 24 by 24 grid in the manner of Lucide.
+const ICONS = {
+  projects: [['rect', { x: 3, y: 3, width: 7, height: 7, rx: 1 }], ['rect', { x: 14, y: 3, width: 7, height: 7, rx: 1 }], ['rect', { x: 14, y: 14, width: 7, height: 7, rx: 1 }], ['rect', { x: 3, y: 14, width: 7, height: 7, rx: 1 }]],
+  organization: [['path', { d: 'M20 7h-9M14 17H5' }], ['circle', { cx: 17, cy: 17, r: 3 }], ['circle', { cx: 7, cy: 7, r: 3 }]],
+  support: [['circle', { cx: 12, cy: 12, r: 10 }], ['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'm4.93 4.93 4.24 4.24M14.83 9.17l4.24-4.24M14.83 14.83l4.24 4.24M9.17 14.83l-4.24 4.24' }]],
+  organizations: [['rect', { x: 4, y: 2, width: 16, height: 20, rx: 2 }], ['path', { d: 'M9 22v-4h6v4M8 6h.01M16 6h.01M12 6h.01M12 10h.01M12 14h.01M16 10h.01M16 14h.01M8 10h.01M8 14h.01' }]],
+  invoices: [['path', { d: 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M10 9H8M16 13H8M16 17H8' }]],
+  volumes: [['ellipse', { cx: 12, cy: 5, rx: 9, ry: 3 }], ['path', { d: 'M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0' }]],
+  zones: [['circle', { cx: 12, cy: 12, r: 10 }], ['path', { d: 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20M2 12h20' }]],
+  hosts: [['rect', { x: 2, y: 2, width: 20, height: 8, rx: 2 }], ['rect', { x: 2, y: 14, width: 20, height: 8, rx: 2 }], ['path', { d: 'M6 6h.01M6 18h.01' }]],
+  search: [['circle', { cx: 11, cy: 11, r: 8 }], ['path', { d: 'm21 21-4.3-4.3' }]],
+  sun: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41' }]],
+  moon: [['path', { d: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z' }]],
+  updown: [['path', { d: 'm7 15 5 5 5-5M7 9l5-5 5 5' }]],
+  chevron: [['path', { d: 'm9 18 6-6-6-6' }]],
+  panel: [['rect', { x: 3, y: 3, width: 18, height: 18, rx: 2 }], ['path', { d: 'M9 3v18' }]],
+};
+function icon(name) {
+  return s('svg', { class: 'icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, (ICONS[name] || []).map(([tag, attrs]) => s(tag, attrs)));
 }
 
 function replace(el, ...children) {
@@ -248,7 +354,7 @@ async function switchOrganization(name) {
   render();
 }
 
-// A menu that hangs from the top bar. `items` are links, buttons or headings; choosing
+// A menu that opens from the sidebar. `items` are links, buttons or headings; choosing
 // one closes it, and so does a click elsewhere or Escape.
 function dropdown(kind, summary, items) {
   const menu = h('details', { class: `menu ${kind}` },
@@ -280,14 +386,11 @@ function caps() {
   };
 }
 
-// What only the installation's operators see, as a menu in the top bar.
+// What only the installation's operators see: a group of its own in the sidebar.
 const INSTALLATION = [['organizations', 'Organizations'], ['invoices', 'Invoices'], ['volumes', 'Volumes'], ['zones', 'Zones'], ['hosts', 'Hosts']];
-function installationMenu(active) {
+function installationPages() {
   const c = caps();
-  const items = INSTALLATION.filter(([key]) => (key !== 'organizations' || c.multi_org) && (key !== 'invoices' || c.billing));
-  const here = items.find(([key]) => key === active);
-  return dropdown(here ? 'active' : '', here ? `Installation · ${here[1]}` : 'Installation',
-    items.map(([key, label]) => h('a', { href: `#/${key}`, role: 'menuitem', class: key === active ? 'active' : '' }, label)));
+  return INSTALLATION.filter(([key]) => (key !== 'organizations' || c.multi_org) && (key !== 'invoices' || c.billing));
 }
 
 // A new password for the person signed in. Asked from the menu and from the account page.
@@ -306,12 +409,16 @@ function changePassword() {
   });
 }
 
-// Who is signed in, and what they can do about that: at the right of the top bar.
+// Who is signed in, and what they can do about that: at the foot of the sidebar.
 function userMenu(active) {
   const me = session.me;
   const orgs = me.organizations || [];
   return dropdown(`user ${active === 'account' ? 'active' : ''}`,
-    [h('b', null, me.name), h('span', { class: 'muted' }, ` · ${me.organization}`)],
+    [
+      h('span', { class: 'avatar', 'aria-hidden': 'true' }, (me.name || '?').trim().slice(0, 1).toUpperCase()),
+      h('span', { class: 'who-text' }, h('b', null, me.name), h('span', { class: 'muted' }, me.organization)),
+      icon('updown'),
+    ],
     [
       h('div', { class: 'menu-head' }, h('b', null, me.name), h('div', { class: 'muted' }, `${me.role} of ${me.organization}`, me.person ? '' : ' · an API token')),
       orgs.length > 1 ? [
@@ -330,29 +437,133 @@ function userMenu(active) {
     ]);
 }
 
+// Where the page shown is, from the top down, as the bar above it says: pairs of a
+// name and, for all but the last, the address it leads to.
+const PROJECT_TABS = { map: 'Map', cost: 'Map', doctor: 'Doctor', deploys: 'Deploys', gitops: 'GitOps', volumes: 'Volumes', secrets: 'Secrets', settings: 'Settings' };
+function trail(active) {
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(safeDecode);
+  if (active === 'projects') {
+    if (parts[0] === 'new') return [['Projects', '#/projects'], ['New project']];
+    if (parts[0] === 'projects' && parts[1]) {
+      return [['Projects', '#/projects'], [parts[1], `#/projects/${encodeURIComponent(parts[1])}`], [PROJECT_TABS[parts[2] || 'map'] || 'Map']];
+    }
+    return [['Projects']];
+  }
+  if (active === 'organization') {
+    const top = caps().accounts ? session.me.organization : 'Settings';
+    const pages = organizationPages().flatMap(([, items]) => items);
+    if (parts[1] === 'billing' && parts[2]) return [[top, '#/organization'], ['Billing', '#/organization/billing'], ['Invoice']];
+    const here = pages.find(([key]) => key === parts[1]) || pages[0];
+    return here ? [[top, '#/organization'], [here[1]]] : [[top]];
+  }
+  if (active === 'support') return parts[1] ? [['Support', '#/support'], ['Ticket']] : [['Support']];
+  if (active === 'account') return [['Your account']];
+  const installation = INSTALLATION.find(([key]) => key === active);
+  return installation ? [['Installation'], [installation[1]]] : [];
+}
+
+// The organization's projects, by name, listed under "Projects" in the sidebar so
+// that any of them is one click away. Kept between pages and asked for again now and
+// then; the list of projects itself keeps it fresh while it is open.
+const projectLinks = { names: null, at: 0, organization: null };
+function drawProjectLinks(box = document.querySelector('.nav-sub')) {
+  if (!box) return;
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(safeDecode);
+  const current = parts[0] === 'projects' ? parts[1] : null;
+  // Going from one project to another keeps the tab: from one's deploys to the other's.
+  const tab = current && parts[2] && parts[2] !== 'map' && parts[2] !== 'cost' && PROJECT_TABS[parts[2]] ? `/${parts[2]}` : '';
+  const names = projectLinks.organization === session.me?.organization ? (projectLinks.names || []) : [];
+  replace(box,
+    names.map((name) => h('a', {
+      href: `#/projects/${encodeURIComponent(name)}${tab}`, title: name,
+      class: name === current ? 'active' : '', 'aria-current': name === current ? 'page' : null,
+    }, h('span', { class: 'grow' }, name))),
+    canWrite() ? h('a', { href: '#/new', class: parts[0] === 'new' ? 'new active' : 'new' }, h('span', { class: 'grow' }, '+ New project')) : null);
+}
+function setProjectLinks(names) {
+  const organization = session.me?.organization;
+  const same = projectLinks.organization === organization && (projectLinks.names || []).join('\n') === names.join('\n') && projectLinks.names;
+  Object.assign(projectLinks, { names, at: Date.now(), organization });
+  if (!same) drawProjectLinks();
+}
+async function refreshProjectLinks() {
+  const organization = session.me?.organization;
+  if (projectLinks.organization === organization && Date.now() - projectLinks.at < 10000) return;
+  if (projectLinks.organization !== organization) projectLinks.names = null;
+  Object.assign(projectLinks, { at: Date.now(), organization });
+  try {
+    const data = await api('GET', '/v1/projects');
+    if (session.me?.organization !== organization) return;
+    setProjectLinks(data.projects.map((p) => p.name));
+  } catch { /* the list stays as it was */ }
+}
+
+// The sidebar at the left, and the page beside it. Under a certain width the sidebar
+// is put away, and a bar at the top brings it out over the page.
 function shell(active, content, flush) {
-  const link = (href, label, key) => h('a', { href, class: active === key ? 'active' : '' }, label);
-  return h('div', { class: 'shell' },
-    h('header', { class: 'topbar' },
-      h('a', { class: 'brand', href: '#/projects' }, h('span', { class: 'mark' }, h('i'), h('i'), h('i'), h('i')), 'Fyrtal'),
-      h('nav', { class: 'nav' },
-        link('#/projects', 'Projects', 'projects'),
-        link('#/organization', caps().accounts ? 'Organization' : 'Settings', 'organization'),
-        caps().support ? h('a', { href: '#/support', class: active === 'support' ? 'active' : '' }, 'Support',
+  // Inside a project it is the project's own line below that is lit, not "Projects".
+  const inProject = /^#\/(projects\/.|new)/.test(location.hash);
+  const link = (key, label, extra) => {
+    const here = active === key && !(key === 'projects' && inProject);
+    return h('a', { href: `#/${key}`, title: label, class: here ? 'active' : '', 'aria-current': here ? 'page' : null },
+      icon(key), h('span', { class: 'grow' }, label), extra);
+  };
+  const projects = h('div', { class: 'nav-sub' });
+  drawProjectLinks(projects);
+  refreshProjectLinks();
+  const installation = isOperator() ? installationPages() : [];
+  const where = trail(active);
+  // The tab says the same, the nearest first, so several of them can be told apart.
+  document.title = [...where.map(([label]) => label).reverse(), 'Fyrtal'].join(' · ');
+  const brand = () => h('a', { class: 'brand', href: '#/projects' }, h('span', { class: 'mark' }, h('i'), h('i'), h('i'), h('i')), h('span', { class: 'brand-name' }, 'Fyrtal'));
+  const theme = h('button', { class: 'icon-button', type: 'button' });
+  const drawTheme = () => {
+    const label = isDark() ? 'Switch to the light theme' : 'Switch to the dark theme';
+    theme.title = label;
+    theme.setAttribute('aria-label', label);
+    replace(theme, icon(isDark() ? 'sun' : 'moon'));
+  };
+  theme.addEventListener('click', () => { setTheme(!isDark()); drawTheme(); });
+  drawTheme();
+  const el = h('div', { class: 'shell' },
+    h('aside', { class: 'sidebar', id: 'sidebar' },
+      h('div', { class: 'sidebar-head' }, brand()),
+      h('button', {
+        class: 'kbd-trigger', type: 'button', title: 'Command palette (⌘K / Ctrl+K)',
+        onclick: () => openCommandPalette(),
+      }, icon('search'), h('span', { class: 'grow' }, 'Jump…'), h('kbd', null, '⌘K')),
+      h('nav', { class: 'nav', 'aria-label': 'Main' },
+        h('h3', null, 'Platform'),
+        link('projects', 'Projects'),
+        projects,
+        link('organization', caps().accounts ? 'Organization' : 'Settings'),
+        caps().support ? link('support', 'Support',
           // How many tickets wait for this side.
           session.me.tickets_waiting ? h('span', { class: 'count' }, session.me.tickets_waiting) : null) : null,
-        // The installation itself, for those who run it: one menu, apart from what
+        // The installation itself, for those who run it: a group apart from what
         // everyone has, so an operator's own organization is not mixed up with all of them.
-        isOperator() ? installationMenu(active) : null),
-      h('div', { class: 'who' },
+        installation.length ? [h('h3', null, 'Installation'), installation.map(([key, label]) => link(key, label))] : null),
+      h('div', { class: 'sidebar-foot' }, userMenu(active), theme),
+      sidebarRail()),
+    h('div', { class: 'sidebar-scrim', onclick: () => el.classList.remove('sidebar-open') }),
+    h('div', { class: 'main' },
+      h('header', { class: 'topbar' },
         h('button', {
-          class: 'kbd-trigger', type: 'button', title: 'Command palette (⌘K / Ctrl+K)',
-          onclick: () => openCommandPalette(),
-        }, 'Jump…', h('kbd', null, '⌘K')),
-        userMenu(active))),
-    session.me.email_confirmed === false ? confirmBar() : null,
-    session.me.delete_after ? leavingBar() : null,
-    h('main', { class: flush ? 'page flush' : 'page' }, content));
+          class: 'icon-button sidebar-toggle', type: 'button', title: 'Fold or open the sidebar (⌘B)', 'aria-label': 'Fold or open the sidebar', 'aria-controls': 'sidebar',
+          onclick: () => toggleSidebar(),
+        }, icon('panel')),
+        h('span', { class: 'topbar-sep' }),
+        h('nav', { class: 'crumbs', 'aria-label': 'Where you are' }, where.map(([label, href], index) => [
+          index ? icon('chevron') : null,
+          href && index < where.length - 1 ? h('a', { href }, label) : h('span', { class: index === where.length - 1 ? 'here' : '', 'aria-current': index === where.length - 1 ? 'page' : null }, label),
+        ]))),
+      session.me.email_confirmed === false ? confirmBar() : null,
+      session.me.delete_after ? leavingBar() : null,
+      h('main', { class: flush ? 'page flush' : 'page' }, content)));
+  // Choosing a page that is already open changes no address, so the sidebar is put away by hand.
+  el.querySelector('.nav').addEventListener('click', (event) => { if (event.target.closest('a')) el.classList.remove('sidebar-open'); });
+  applySidebar(el, false);
+  return el;
 }
 
 // Shown from the moment a person asks for their account to be deleted until it is, or until they take that back.
@@ -704,29 +915,34 @@ function showOnce(title, intro, text) {
 
 // Everything that belongs to the organization as a whole, under one heading:
 // who is in it, the tokens that act for it, its volumes and its audit log.
-async function organizationView(tab, item) {
+// The organization's pages, grouped by what they are for: the groups are told apart
+// in the row of tabs, so it can grow without becoming a row of unrelated ones.
+function organizationPages() {
   const c = caps();
-  if (tab === 'billing' && item && c.billing) return invoiceView(item);
-  // Grouped by what they are for, so the list can grow without becoming a row of unrelated tabs.
   const owner = isOwner();
-  const groups = [
+  return [
     ...(c.accounts ? [['People', [['team', 'Team'], ...(owner && c.oidc ? [['sso', 'Single sign-on']] : [])]]] : []),
     ['Access', [['tokens', 'API tokens']]],
     ['Operations', [...(owner ? [['alerts', 'Alerts']] : []), ['volumes', 'Volumes']]],
     ...(c.billing ? [['Money', [['billing', 'Billing'], ['invoices', 'Invoices']]]] : []),
     ...(owner ? [['Records', [['audit', 'Audit log']]]] : []),
   ];
+}
+
+async function organizationView(tab, item) {
+  const c = caps();
+  if (tab === 'billing' && item && c.billing) return invoiceView(item);
+  const groups = organizationPages();
   const pages = groups.flatMap(([, items]) => items);
   const current = pages.some(([key]) => key === tab) ? tab : (pages[0]?.[0] || 'tokens');
   const body = h('div');
   replace(root, shell('organization', h('div', { class: 'settings' },
     h('nav', { class: 'side-nav', 'aria-label': 'Organization' },
-      h('h1', null, session.me.organization),
       groups.map(([title, items]) => [
         h('h2', null, title),
         items.map(([key, label]) => h('a', { href: `#/organization/${key}`, class: key === current ? 'active' : '', 'aria-current': key === current ? 'page' : null }, label)),
       ])),
-    // No title of its own: the list beside it says which page this is, and each page has its headings.
+    // No title of its own: the tabs and the bar above say which page this is, and each page has its headings.
     h('div', { class: 'narrow settings-body' }, body))));
   if (current === 'volumes') return volumesView(body, '/v1/organization/volumes');
   if (current === 'audit') return auditView(body);
@@ -862,9 +1078,9 @@ async function settingsView(body, tab) {
               );
             },
           }) }, 'New MCP agent token')),
-        h('div', { style: 'margin:10px 0 14px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg-soft,transparent)' },
-          h('div', { class: 'muted', style: 'margin-bottom:6px;font-size:12px' }, 'Connect an MCP client (Claude Code, Cursor, etc.) to this control plane:'),
-          h('pre', { style: 'margin:0;white-space:pre-wrap;font-size:12px' },
+        h('div', { class: 'inset-box' },
+          h('div', { class: 'muted' }, 'Connect an MCP client (Claude Code, Cursor, etc.) to this control plane:'),
+          h('pre', null,
             `claude mcp add --transport http fyrtal ${window.location.origin}/mcp \\\n  --header "Authorization: Bearer <token>"`)),
         table(['Name', 'Type', 'Role', 'Reaches', 'Made by', 'Made', ''], tokens.tokens.map((t) => h('tr', null,
           h('td', null, h('b', null, t.name), t.this ? h('span', { class: 'muted' }, ' · in use here') : null),
@@ -1566,6 +1782,7 @@ async function projectsView() {
   const load = async () => {
     let data;
     try { data = await api('GET', '/v1/projects'); } catch (error) { return replace(body, failure(error)); }
+    setProjectLinks(data.projects.map((p) => p.name));
     const rows = data.projects.map((p) => h('tr', { class: 'link', onclick: () => { location.hash = `#/projects/${encodeURIComponent(p.name)}`; } },
       h('td', null, h('b', null, p.name)),
       h('td', null, p.zone || h('span', { class: 'muted' }, 'not placed')),
@@ -1612,22 +1829,23 @@ function loadTerminalLibrary() {
 // The sixteen colours programs ask for by name, chosen to read well on each background.
 const TERMINAL_COLOURS = {
   light: {
-    black: '#1a1915', red: '#b3402f', green: '#3d7a52', yellow: '#8f6b00', blue: '#2f6aa3', magenta: '#8a4a9e', cyan: '#2a7d83', white: '#73726c',
-    brightBlack: '#5c5b55', brightRed: '#c2633f', brightGreen: '#2f6b44', brightYellow: '#7d560c', brightBlue: '#24588c', brightMagenta: '#763c89', brightCyan: '#1f6a70', brightWhite: '#1a1915',
+    black: '#0a0a0a', red: '#dc2626', green: '#15803d', yellow: '#a16207', blue: '#2563eb', magenta: '#9333ea', cyan: '#0e7490', white: '#737373',
+    brightBlack: '#525252', brightRed: '#b91c1c', brightGreen: '#166534', brightYellow: '#854d0e', brightBlue: '#1d4ed8', brightMagenta: '#7e22ce', brightCyan: '#155e75', brightWhite: '#0a0a0a',
   },
   dark: {
-    black: '#3a3935', red: '#e88d7d', green: '#86c098', yellow: '#dcb565', blue: '#8fb8e0', magenta: '#c9a0dc', cyan: '#83c5c9', white: '#d9d6cc',
-    brightBlack: '#a3a097', brightRed: '#f0a596', brightGreen: '#a2d3b1', brightYellow: '#e8c986', brightBlue: '#aacbeb', brightMagenta: '#d9b8e8', brightCyan: '#a0d6d9', brightWhite: '#f3f1ea',
+    black: '#404040', red: '#f87171', green: '#4ade80', yellow: '#facc15', blue: '#60a5fa', magenta: '#c084fc', cyan: '#22d3ee', white: '#d4d4d4',
+    brightBlack: '#a3a3a3', brightRed: '#fca5a5', brightGreen: '#86efac', brightYellow: '#fde047', brightBlue: '#93c5fd', brightMagenta: '#d8b4fe', brightCyan: '#67e8f9', brightWhite: '#fafafa',
   },
 };
 
+// Written out rather than read from the stylesheet: the terminal understands fewer
+// ways of naming a colour than the stylesheet uses. The background is the card's.
 function terminalTheme() {
-  const css = getComputedStyle(document.documentElement);
-  const value = (name) => css.getPropertyValue(name).trim();
-  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const dark = isDark();
   return {
-    background: value('--surface'), foreground: value('--text'), cursor: value('--accent'), cursorAccent: value('--surface'),
-    selectionBackground: dark ? 'rgba(243, 241, 234, 0.22)' : 'rgba(26, 25, 21, 0.16)',
+    background: dark ? '#171717' : '#ffffff', foreground: dark ? '#fafafa' : '#0a0a0a',
+    cursor: dark ? '#f0c648' : '#c99a12', cursorAccent: dark ? '#171717' : '#ffffff',
+    selectionBackground: dark ? 'rgba(250, 250, 250, 0.22)' : 'rgba(10, 10, 10, 0.14)',
     ...(dark ? TERMINAL_COLOURS.dark : TERMINAL_COLOURS.light),
   };
 }
@@ -2313,7 +2531,6 @@ async function projectView(name, tab) {
     const doc = view.doctor;
     const docCls = !doc ? '' : doc.score >= 85 ? 'ok' : doc.score >= 65 ? 'warn' : 'bad';
     replace(head,
-      h('h1', null, name),
       h('div', { class: 'tabs' }, tabButton('map', 'Map'), tabButton('doctor', 'Doctor'),
         tabButton('deploys', 'Deploys'), tabButton('gitops', 'GitOps'), tabButton('volumes', 'Volumes'),
         tabButton('secrets', 'Secrets'), tabButton('settings', 'Settings')),
@@ -2467,8 +2684,8 @@ async function projectView(name, tab) {
         transform: `translate(${at.x},${at.y})`, tabindex: '0', role: 'button', 'data-name': node.name,
         'aria-label': `${node.kind} ${node.name}, ${state.text}`,
       },
-        s('rect', { class: 'box', width: NODE.w, height: NODE.h, rx: 3 }),
-        s('rect', { class: 'bar', x: 0, y: 0, width: 4, height: NODE.h }),
+        s('rect', { class: 'box', width: NODE.w, height: NODE.h, rx: 4 }),
+        s('rect', { class: 'bar', x: 7, y: 12, width: 3, height: NODE.h - 24, rx: 1.5 }),
         s('text', { class: 'kind', x: 18, y: 21 }, kind),
         s('text', { class: node.kind === 'ingress' ? 'name host' : 'name', x: 18, y: 42 }, label,
           label !== node.name ? s('title', null, node.name) : null),
@@ -2618,8 +2835,8 @@ async function projectView(name, tab) {
       },
       database: {
         title: 'Add a database',
-        intro: 'PostgreSQL or Redis on its own volume, with snapshots. Services that use it get its address with the password in it: DATABASE_URL for PostgreSQL, REDIS_URL for Redis.',
-        fields: [nameField, { key: 'engine', label: 'Engine', options: ['postgres', 'redis'], value: 'postgres' },
+        intro: 'PostgreSQL, Redis or SQLite on its own volume, with snapshots. Services that use it get DATABASE_URL for PostgreSQL, REDIS_URL for Redis, or SQLITE_URL and SQLITE_AUTH_TOKEN for SQLite.',
+        fields: [nameField, { key: 'engine', label: 'Engine', options: ['postgres', 'redis', 'sqlite'], value: 'postgres' },
           { key: 'storage', label: 'Volume size', value: '10Gi' }],
         add: (text, v) => SpecEdit.addDatabase(text, v.name, { storage: v.storage, engine: v.engine }),
       },
@@ -3004,9 +3221,8 @@ async function projectView(name, tab) {
         term.xterm.onResize(({ cols, rows }) => send(JSON.stringify({ resize: [cols, rows] })));
         term.observer = new ResizeObserver(fitTerminal);
         term.observer.observe(term.box);
-        term.scheme = matchMedia('(prefers-color-scheme: dark)');
         term.onScheme = () => { term.xterm.options.theme = terminalTheme(); };
-        term.scheme.addEventListener('change', term.onScheme);
+        document.addEventListener(THEME_EVENT, term.onScheme);
       } else {
         term.xterm.reset();
       }
@@ -3049,7 +3265,7 @@ async function projectView(name, tab) {
   const disposeTerminal = () => {
     closeTerminal();
     if (term.observer) term.observer.disconnect();
-    if (term.scheme) term.scheme.removeEventListener('change', term.onScheme);
+    if (term.onScheme) document.removeEventListener(THEME_EVENT, term.onScheme);
     if (term.xterm) term.xterm.dispose();
   };
 
@@ -3076,8 +3292,8 @@ async function projectView(name, tab) {
     if (node.kind === 'database') {
       return [
         text('storage', 'Volume size', 'storage', node.storage),
-        text('version', `${node.engine === 'redis' ? 'Redis' : 'PostgreSQL'} version`, 'version', node.version),
-        { ...text('readReplicas', 'Read replicas', 'readReplicas', node.read_replicas || 0, 'Streaming read-only replicas spread across hosts (0–10).'), numeric: true },
+        text('version', `${ENGINE_NAMES[node.engine] || 'PostgreSQL'} version`, 'version', node.version, node.engine === 'sqlite' ? 'A version of libSQL\'s server, which is what serves the file.' : undefined),
+        ...(node.engine === 'sqlite' ? [] : [{ ...text('readReplicas', 'Read replicas', 'readReplicas', node.read_replicas || 0, 'Streaming read-only replicas spread across hosts (0–10).'), numeric: true }]),
         { ...text('cpu', 'vCPU reserved', 'resources.cpu', node.cpu), numeric: true },
         text('memory', 'Memory reserved', 'resources.memory', node.memory),
       ];
@@ -3147,7 +3363,8 @@ async function projectView(name, tab) {
   const connectDialog = (node) => {
     const dialog = h('dialog', { class: 'dialog form wide', 'aria-label': `Connect locally to ${node.name}` });
     const close = () => { dialog.close(); dialog.remove(); };
-    const isPg = node.kind === 'database' && node.engine !== 'redis';
+    const isSqlite = node.kind === 'database' && node.engine === 'sqlite';
+    const isPg = node.kind === 'database' && node.engine !== 'redis' && !isSqlite;
     const isRedis = node.kind === 'database' && node.engine === 'redis';
     const localPort = isPg ? 5432 : isRedis ? 6379 : (node.port || 8080);
     const proxyCmd = `fyrtal proxy ${name} ${node.name} --local ${localPort}`;
@@ -3161,7 +3378,15 @@ async function projectView(name, tab) {
     replace(dialog, h('div', { class: 'stack' },
       h('div', { class: 'row' }, h('h2', { class: 'grow' }, `Connect locally to ${node.name}`),
         h('button', { type: 'button', class: 'quiet small', onclick: close }, 'Close')),
-      node.kind === 'database' ? [
+      isSqlite ? [
+        h('p', { class: 'muted' }, 'A SQLite database is served over HTTP by libSQL\'s server. Any libSQL client reaches it through a tunnel, with an address and a token:'),
+        h('div', { class: 'stack tight' },
+          h('h3', null, 'Local tunnel + address with its token'),
+          copySnippet(`fyrtal db url ${name} ${node.name}`)),
+        h('div', { class: 'stack tight' },
+          h('h3', null, 'Then, for example'),
+          copySnippet('import { createClient } from "@libsql/client";\nconst db = createClient({ url: "<the address it printed>" });\nawait db.execute("SELECT 1");')),
+      ] : node.kind === 'database' ? [
         h('p', { class: 'muted' }, 'One-command authenticated CLI access (tunnel + credentials handled automatically):'),
         h('div', { class: 'stack tight' },
           h('h3', null, 'Interactive shell'),
@@ -3190,6 +3415,8 @@ async function projectView(name, tab) {
   };
 
   const explorerDialog = (node) => {
+    // Both speak SQL and answer in rows; what differs is said where it does.
+    const isSqlite = node.engine === 'sqlite';
     const isPg = node.engine !== 'redis';
     const dialog = h('dialog', { class: 'dialog form wide', 'aria-label': `Explore ${node.name}` });
     dialog.style.maxWidth = '960px';
@@ -3199,8 +3426,9 @@ async function projectView(name, tab) {
     const queryInput = h('textarea', {
       rows: 5,
       class: 'mono',
-      placeholder: isPg ? 'SELECT now();' : 'SCAN 0 COUNT 50',
-      value: isPg ? 'SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = \'public\' ORDER BY 2 LIMIT 50;' : 'SCAN 0 COUNT 50',
+      placeholder: isSqlite ? "SELECT datetime('now');" : isPg ? 'SELECT now();' : 'SCAN 0 COUNT 50',
+      value: isSqlite ? 'SELECT name, type FROM sqlite_schema ORDER BY name LIMIT 50;'
+        : isPg ? 'SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = \'public\' ORDER BY 2 LIMIT 50;' : 'SCAN 0 COUNT 50',
     });
     const readOnlyBox = h('input', { type: 'checkbox', checked: true });
     const replicaBox = h('input', { type: 'checkbox', checked: false });
@@ -3247,7 +3475,7 @@ async function projectView(name, tab) {
                   ? `${res.row_count} ${res.row_count === 1 ? 'row' : 'rows'}${res.truncated ? ' (showing first 500)' : ''}`
                   : (res.message || 'Done')),
               cols.length ? h('button', { type: 'button', class: 'small', onclick: () => downloadCsv(cols, rows) }, 'Export CSV') : null),
-            cols.length ? h('div', { style: 'overflow:auto; max-height:320px; border:1px solid var(--border); border-radius:6px;' },
+            cols.length ? h('div', { class: 'scroll-box tall' },
               h('table', null,
                 h('thead', null, h('tr', null, cols.map((c) => h('th', { class: 'mono' }, c)))),
                 h('tbody', null, rows.map((r) => h('tr', null, r.map((cell) => h('td', { class: 'mono' }, cell))))))) : null);
@@ -3275,9 +3503,9 @@ async function projectView(name, tab) {
           const exts = st.extensions || [];
           replace(statsBox,
             h('div', { class: 'row wrap' },
-              badge(`PostgreSQL ${st.version || ''}`, 'ok'),
+              badge(`${isSqlite ? 'SQLite' : 'PostgreSQL'} ${st.version || ''}`, 'ok'),
               badge(`Size ${fmtBytes(st.size_bytes)}`, ''),
-              badge(`Connections ${st.connections_total ?? 0} / ${st.max_connections ?? '?'} (${st.connections_active ?? 0} active)`, ''),
+              isSqlite ? null : badge(`Connections ${st.connections_total ?? 0} / ${st.max_connections ?? '?'} (${st.connections_active ?? 0} active)`, ''),
               st.cache_hit_ratio_pct !== null && st.cache_hit_ratio_pct !== undefined
                 ? badge(`Cache hit ${st.cache_hit_ratio_pct}%`, st.cache_hit_ratio_pct >= 95 ? 'ok' : 'warn') : null),
             exts.length ? h('div', { class: 'row wrap chips' },
@@ -3285,9 +3513,9 @@ async function projectView(name, tab) {
               exts.map((e) => badge(`${e.name} ${e.version}`, ''))) : null,
             tables.length ? [
               h('h3', null, `Tables (${tables.length}) — click to preview`),
-              h('div', { style: 'overflow:auto; max-height:180px; border:1px solid var(--border); border-radius:6px;' },
+              h('div', { class: 'scroll-box short' },
                 h('table', null,
-                  h('thead', null, h('tr', null, h('th', null, 'Table'), h('th', { class: 'right' }, '~Rows'), h('th', { class: 'right' }, 'Size'))),
+                  h('thead', null, h('tr', null, h('th', null, 'Table'), h('th', { class: 'right' }, isSqlite ? 'Rows' : '~Rows'), isSqlite ? null : h('th', { class: 'right' }, 'Size'))),
                   h('tbody', null, tables.map((t) => h('tr', {
                     class: 'link',
                     onclick: () => {
@@ -3296,9 +3524,9 @@ async function projectView(name, tab) {
                       if (isOwner()) runQuery();
                     },
                   },
-                    h('td', { class: 'mono' }, `${t.schema}.${t.name}`),
-                    h('td', { class: 'num right' }, String(t.rows_est ?? 0)),
-                    h('td', { class: 'num right' }, fmtBytes(t.total_bytes)))))))
+                    h('td', { class: 'mono' }, isSqlite ? t.name : `${t.schema}.${t.name}`),
+                    h('td', { class: 'num right' }, isSqlite && t.rows_est === null ? '—' : String(t.rows_est ?? 0)),
+                    isSqlite ? null : h('td', { class: 'num right' }, fmtBytes(t.total_bytes)))))))
             ] : h('p', { class: 'muted' }, 'No user tables yet.'));
         } else {
           const ks = st.keyspace || [];
@@ -3391,7 +3619,7 @@ async function projectView(name, tab) {
                 ? badge(`Cache hit ${hd.cache_hit_ratio_pct}%`, hd.cache_hit_ratio_pct >= 95 ? 'ok' : 'warn') : null,
               hd.deadlocks ? badge(`Deadlocks ${hd.deadlocks}`, 'bad') : null),
             h('h3', null, `Active queries (${active.length})`),
-            active.length ? h('div', { style: 'overflow:auto; max-height:200px; border:1px solid var(--border); border-radius:6px;' },
+            active.length ? h('div', { class: 'scroll-box' },
               h('table', null,
                 h('thead', null, h('tr', null, h('th', null, 'PID'), h('th', null, 'State'), h('th', { class: 'right' }, 'Duration'), h('th', null, 'Query'), h('th', null, ''))),
                 h('tbody', null, active.map((q) => h('tr', null,
@@ -3413,7 +3641,7 @@ async function projectView(name, tab) {
             h('h3', null, `Top slow queries (pg_stat_statements)`),
             !hd.pg_stat_statements_enabled
               ? h('div', { class: 'notice' }, 'pg_stat_statements is not loaded on this pod yet. Redeploy or update the database to pick up Fyrtal\'s auto-tuned configuration.')
-              : slow.length ? h('div', { style: 'overflow:auto; max-height:240px; border:1px solid var(--border); border-radius:6px;' },
+              : slow.length ? h('div', { class: 'scroll-box' },
                 h('table', null,
                   h('thead', null, h('tr', null, h('th', { class: 'right' }, 'Calls'), h('th', { class: 'right' }, 'Mean'), h('th', { class: 'right' }, 'Max'), h('th', { class: 'right' }, 'Total'), h('th', null, 'Query'))),
                   h('tbody', null, slow.map((s) => h('tr', null,
@@ -3712,9 +3940,12 @@ async function projectView(name, tab) {
     if (targetDb) {
       const engine = targetDb.engine || 'postgres';
       const sameEngine = g.edges.filter((e) => e.from === edge.from && g.nodes.some((n) => n.name === e.to && n.kind === 'database' && (n.engine || 'postgres') === engine)).length;
-      const url = engine === 'redis' ? `redis://default:…@${address}/0` : `postgres://app:…@${address}/app`;
+      const url = engine === 'sqlite' ? `http://${address}` : engine === 'redis' ? `redis://default:…@${address}/0` : `postgres://app:…@${address}/app`;
+      // A SQLite database's token comes beside its address, for a libSQL client takes them apart.
+      if (engine === 'sqlite') variables.unshift([`${prefix}_AUTH_TOKEN`, '…']);
       variables.unshift([`${prefix}_URL`, url]);
-      if (sameEngine === 1) variables.unshift([engine === 'redis' ? 'REDIS_URL' : 'DATABASE_URL', url]);
+      if (sameEngine === 1 && engine === 'sqlite') variables.unshift(['SQLITE_URL', url], ['SQLITE_AUTH_TOKEN', '…']);
+      else if (sameEngine === 1) variables.unshift([engine === 'redis' ? 'REDIS_URL' : 'DATABASE_URL', url]);
     } else {
       variables.unshift([`${prefix}_URL`, `http://${address}`]);
     }
@@ -4081,7 +4312,7 @@ async function projectView(name, tab) {
           ? h('button', { class: 'small', onclick: () => connectDialog(node) }, 'Connect locally') : null,
         node.kind === 'database' && isRunningResource && pods.length
           ? h('button', { class: 'small primary', onclick: () => explorerDialog(node) }, node.engine === 'redis' ? 'Explore Redis' : 'Query SQL') : null,
-        node.kind === 'database' && isRunningResource && pods.length
+        node.kind === 'database' && node.engine !== 'sqlite' && isRunningResource && pods.length
           ? h('button', { class: 'small', onclick: () => healthDialog(node) }, 'Health & slow queries') : null,
         isOwner() && node.kind === 'database' && isRunningResource && pods.length
           ? h('button', { class: 'small', onclick: () => cloneDatabaseDialog(node) }, 'Clone (CoW)') : null,
@@ -4191,7 +4422,10 @@ async function projectView(name, tab) {
         return box;
       })() : null,
       node.kind === 'database' && node.backup && pods.length ? backupPanel(node)
-        : node.kind === 'database' && !node.backup && canWrite() && inDraft ? [
+        : node.kind === 'database' && node.engine === 'sqlite' ? [
+          h('h3', null, 'Off-host S3 backups'),
+          h('p', { class: 'muted' }, 'Not built for SQLite yet. The volume\'s snapshots, listed under Volumes, still cover it on this host.'),
+        ] : node.kind === 'database' && !node.backup && canWrite() && inDraft ? [
           h('div', { class: 'row' }, h('h3', { class: 'grow' }, 'Off-host S3 backups'),
             h('button', { class: 'small', onclick: () => setupBackupDialog(node) }, 'Set up S3 backups…')),
           h('p', { class: 'muted' }, 'Snapshots live on the same host. Add an S3 bucket backup for encrypted off-host dumps and point-in-time recovery.'),
@@ -5267,10 +5501,82 @@ async function hostsView() {
       onSubmit: () => act(host.name, 'drain'),
     });
   };
+  // Bytes a second, in the unit that keeps the number short.
+  const rate = (bytes) => {
+    const n = Number(bytes) || 0;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB/s`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)} MB/s`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)} kB/s`;
+    return `${Math.round(n)} B/s`;
+  };
+  const figure = (label, value, note) => h('div', { class: 'stack tight' },
+    h('span', { class: 'muted' }, label), h('b', { class: 'num figure' }, value), note ? h('span', { class: 'muted small-note' }, note) : null);
+  // Every edge taken together: how full, how busy, and what was turned away.
+  const edgeBlock = (edge) => {
+    if (!edge || !edge.edges) {
+      return h('div', { class: 'card pad stack' },
+        h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Edge'), badge('not reporting', 'warn')),
+        h('p', { class: 'muted' }, 'No edge has reported its load. An edge reports every few seconds once it and its host\'s agent are of a version that does.'));
+    }
+    const share = edge.max_connections > 0 ? Math.min(1, edge.tls_open / edge.max_connections) : 0;
+    const bar = h('i');
+    bar.style.width = `${Math.max(share > 0 ? 1 : 0, Math.round(share * 100))}%`;
+    const away = edge.turned_away || {};
+    const reasons = [
+      ['at_limit', 'times every slot was taken', 'bad'], ['per_address', 'over the limit for one address', 'warn'],
+      ['no_pod_answered', 'no pod answered', 'bad'], ['unknown_host', 'for a name nothing serves', ''],
+      ['quic_rate_limited', 'QUIC first packets over the rate', 'warn'],
+    ].filter(([key]) => away[key] > 0);
+    const history = edge.history || [];
+    return h('div', { class: 'card pad stack edge-block' },
+      h('div', { class: 'row' },
+        h('h2', { class: 'grow' }, 'Edge'),
+        badge(count(edge.edges, 'edge'), 'ok'),
+        share >= 0.8 ? badge('nearly full', 'bad') : null),
+      h('div', { class: 'facts-row' },
+        figure('Open connections', String(edge.open), `${edge.tls_open} of ${edge.max_connections} TLS slots`),
+        figure('New connections', `${edge.per_second.connections}/s`, `${edge.accepted} since the edges started`),
+        figure('To pods', rate(edge.per_second.bytes_in)),
+        figure('To clients', rate(edge.per_second.bytes_out)),
+        figure('HTTP/3 datagrams', `${edge.per_second.datagrams}/s`)),
+      h('div', { class: 'stack tight' },
+        h('div', { class: 'row' }, h('span', { class: 'grow' }, 'How full'),
+          h('span', { class: 'num muted' }, `${share > 0 && share < 0.001 ? 'under 0.1' : (share * 100).toFixed(share < 0.1 ? 1 : 0)}% of the connections the edges may hold`)),
+        h('div', { class: 'meter' }, bar)),
+      history.length > 1 ? h('div', { class: 'edge-sparks' },
+        h('div', { class: 'stack tight' }, h('span', { class: 'muted' }, 'Open connections, last ten minutes'), sparkline(history.map((p) => p[1]))),
+        h('div', { class: 'stack tight' }, h('span', { class: 'muted' }, 'New connections a second'), sparkline(history.map((p) => p[2])))) : null,
+      h('div', { class: 'row wrap chips' },
+        h('span', { class: 'muted' }, 'Turned away since the edges started:'),
+        reasons.length ? reasons.map(([key, label, kind]) => badge(`${away[key]} ${label}`, kind)) : badge('nothing', 'ok')));
+  };
+  // One host's edge, in that host's card.
+  const edgeLine = (edge) => {
+    if (!edge) return null;
+    const open = (edge.tls?.open || 0) + (edge.http?.open || 0);
+    return [h('dt', null, 'Edge'), h('dd', { class: 'num' },
+      `${open} open of ${edge.max_connections} · ${edge.per_second?.connections ?? 0}/s · ${rate(edge.per_second?.bytes_out)} out`,
+      (edge.tls?.limit_waits || 0) + (edge.http?.limit_waits || 0) > 0 ? [' ', badge('was full', 'bad')] : null,
+      edge.tls?.backend_failed ? [' ', badge(`${edge.tls.backend_failed} unanswered`, 'warn')] : null)];
+  };
+  // Down is what was observed; the state beside it is what a person decided.
   const stateBadge = (host) => {
-    if (!host.seen) return badge('not reporting', 'bad');
+    if (host.down_secs != null) return [badge(`down for ${ago(host.down_secs).replace(/ ago$/, '')}`, 'bad'), host.state === 'active' ? null : [' ', badge(host.state, 'warn')]];
+    if (!host.seen) return badge('not reporting', 'warn');
     return badge(host.state, host.state === 'active' ? 'ok' : 'warn');
   };
+  const diskLine = (disks) => {
+    if (!disks || !disks.length) return null;
+    return [h('dt', null, 'Disks'), h('dd', { class: 'num' }, disks.map((disk, i) => {
+      const pct = disk.size_mb ? Math.round((disk.used_mb / disk.size_mb) * 100) : 0;
+      const text = `${disk.what} ${pct}% of ${size(disk.size_mb)}`;
+      return [i ? ' · ' : null, pct >= 95 ? badge(text, 'bad') : pct >= 85 ? badge(text, 'warn') : text];
+    }))];
+  };
+  const downNote = (host) => (host.down_secs == null ? null : h('p', { class: 'notice bad' },
+    host.seen_secs_ago == null
+      ? 'Never heard from since registration. Its pods are out of every address list; nothing is moved or restored by itself.'
+      : `Not heard from for ${ago(host.seen_secs_ago).replace(/ ago$/, '')}. Its pods are out of every address list; nothing is moved or restored by itself.`));
   const load = async () => {
     let data;
     try { data = await api('GET', '/v1/hosts'); } catch (error) { return replace(body, failure(error)); }
@@ -5278,11 +5584,13 @@ async function hostsView() {
       h('div', { class: 'page-head' }, h('h1', { class: 'grow' }, 'Hosts')),
       h('p', { class: 'muted lead' }, 'A cordoned host keeps what it runs and takes nothing new. Draining also moves its projects to other hosts of the same zone and architecture.'),
       result,
+      data.hosts.length ? edgeBlock(data.edge) : null,
       data.hosts.length ? h('div', { class: 'zones' }, data.hosts.map((host) => h('div', { class: 'card pad stack' },
         h('div', { class: 'row' },
           h('h2', { class: 'grow' }, host.name),
           host.role === 'edge' ? badge('edge', 'accent') : null,
           stateBadge(host)),
+        downNote(host),
         h('dl', { class: 'kv' },
           h('dt', null, 'Zone'), h('dd', null, `${host.zone} · ${host.arch}${host.role && host.role !== 'compute' ? ` · ${host.role}` : ''}`),
           host.labels && Object.keys(host.labels).length
@@ -5292,6 +5600,8 @@ async function hostsView() {
           h('dt', null, 'Agent'), h('dd', null, `${host.agent_version || '—'} · reported ${ago(host.seen_secs_ago)}`,
             host.seen && !host.in_sync ? [' ', badge('applying changes', 'warn')] : null),
           host.pod_prefix ? [h('dt', null, 'Pod addresses'), h('dd', null, h('code', null, host.pod_prefix))] : null,
+          edgeLine(host.edge),
+          diskLine(host.disks),
           h('dt', null, 'Runs'), h('dd', { class: 'num' }, host.role === 'edge' ? 'dedicated edge' : `${count(host.pods, 'pod')} · ${count(host.volumes, 'volume')}`)),
         host.role === 'edge' ? null : meter('vCPU', host.cpu),
         host.role === 'edge' ? null : meter('Memory', host.memory_mb, 'mb'),

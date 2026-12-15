@@ -32,7 +32,7 @@ A separate area for the people who run Fyrtal, not visible to customers.
 |---|---|
 | **Zones** | Per zone and architecture: hosts by state, capacity total, reserved and free, the largest project that still fits, failover readiness, snapshot replication lag, zone state |
 | **Volumes** | Every volume on every host, including detached ones and those whose project was deleted |
-| **Hosts** | Metadata, state, measured against declared capacity, agent version, the projects placed on the host; actions to cordon and drain |
+| **Hosts** | Metadata, state, whether the host is down and for how long, how full its filesystems are, measured against declared capacity, agent version, the projects placed on the host; actions to cordon and drain |
 | **Projects** | All projects across organizations, with their host and zone |
 
 Customers see only a reduced form of zone status when they choose a zone: `open`, `limited` or `full`. Capacity figures are not shown to them.
@@ -109,7 +109,7 @@ Status, 2026-11-26. The console is built into the control plane and served from 
 | Data from elsewhere | in a database's panel: "Copy data in" takes the address of another PostgreSQL database; earlier copies are listed with their outcome, and a click shows a copy's log |
 | Secrets | set, list, delete; credentials for image registries |
 | Zones | capacity for vCPU, memory and volumes; hosts |
-| Hosts | per host: state, hardware, what is reserved, the projects placed there and whether each can be moved; cordon, drain and put back in service |
+| Hosts | per host: state, hardware, what is reserved, the projects placed there and whether each can be moved; cordon, drain and put back in service. Above them, the load of every edge taken together: connections open against how many may be, new connections and bytes a second, the last ten minutes as two small graphs, and what was turned away and why. Each host that runs an edge shows its own share |
 | Audit log | list |
 
 The console has an icon, a description and a picture for link previews. The preview's picture needs the console's hostname to be given a full address.
@@ -118,7 +118,7 @@ Not built: an interactive terminal in a pod, graphs longer than an hour, sign-in
 
 Editing on the map is text surgery, not regeneration (`ui/specedit.js`, with its own tests). It refuses rather than guesses when the part it would touch uses YAML it does not handle: a resource written on one line, anchors and aliases, tabs, several documents in one file. The message says to edit the text instead.
 
-The look: square shapes, almost no borders or shadows (surfaces differ by tone), warm neutral colours, one accent, serif headings. It follows the system's light or dark setting.
+The look is shadcn/ui's neutral theme with its smallest corner radius and flat, bordered panels without shadows, written as plain CSS under shadcn's own token names (`ui/style.css`): no React, no Tailwind, still no build step. Fyrtal's yellow accent takes the place of shadcn's near-black primary. Navigation is a sidebar at the left: its right edge is dragged to resize it, and a button, a click on that edge or ⌘B folds it down to its icons; on narrow screens it is put away behind a button. A bar above every page holds that button and says where the page is (Projects › shop › Deploys); the browser tab's title says the same. The organization's pages are a row of tabs, as a project's are, and every page starts at the same left edge. The console is light by default; a button at the foot of the sidebar switches to dark, and the choice is kept in the browser.
 
 ## Order of building
 
