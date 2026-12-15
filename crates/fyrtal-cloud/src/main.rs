@@ -419,6 +419,10 @@ async fn main() -> Result<()> {
         let st = state.core.clone();
         tokio::spawn(leader::run_as_leader(ha_leader.clone(), "gitops", move || gitops::run(st.clone())));
     }
+    {
+        let st = state.core.clone();
+        tokio::spawn(leader::run_as_leader(ha_leader.clone(), "watch", move || fyrtal_core::watch::run(st.clone())));
+    }
     if let Some(zone) = state.acme_dns_zone.as_deref() {
         let udp = tokio::net::UdpSocket::bind(cli.acme_dns_listen)
             .await

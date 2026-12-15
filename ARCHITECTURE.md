@@ -238,7 +238,10 @@ An installation that sends email tells people when something goes wrong, so that
   - Hooks have an outbox of their own, written in the same transaction as the notice and tried again with growing pauses for about a day. Without a mail server, notices still go to hooks.
   - **A hook reaches the internet only.** Its address must be HTTPS; a name that resolves into a private, loopback or link-local range is refused, and the address checked is the one connected to. Redirects are not followed. The address is sealed, because whoever has a Slack webhook can post to the channel.
 
-Not there: a choice of which notices to get, PagerDuty's own format, and a notice when a certificate cannot be issued or renewed.
+| A machine that runs the project's pods stopped reporting, or reports again | owners and developers | 10 minutes per project |
+| A certificate has under 14 days left and could not be renewed | owners | a day per hostname |
+
+Not there: a choice of which notices to get, PagerDuty's own format, and a notice when a first certificate cannot be issued.
 
 ### Billing
 
@@ -356,7 +359,7 @@ Each host is registered in the control plane with:
 | architecture | `amd64` or `arm64` |
 | provider and provider server ID | power-off through the provider's API during failover |
 | hardware model, threads, memory, volume space | capacity accounting |
-| state | `active`, `cordoned` (no new placements), `draining` (cordoned, and its projects without volumes are being moved away), `down` (not built) |
+| state | `active`, `cordoned` (no new placements), `draining` (cordoned, and its projects without volumes are being moved away). Beside the state, `down_since` is set while the host is not heard from (see Host failure) |
 | agent version | detecting hosts that lag behind |
 | wasm | `true` when `fyrtal-wasm` is enabled and running on the host |
 | labels | free-form, for future placement rules |
@@ -431,7 +434,22 @@ The control plane itself can run on either.
 - **When memory is full, writes are refused.** Three quarters of the pod's memory limit is Redis's own ceiling, and nothing is thrown away to make room. An application that used Redis as a cache that forgets its oldest entries will see errors instead; choosing that behaviour is not in the spec yet.
 - **Copying data in is for PostgreSQL only.** A newer Redis reads an older one's files, so its version may change freely; the engine under a database's name may not.
 
+**SQLite** is the third engine, `engine: sqlite`, for applications written against a SQLite file that must now be shared by several pods, such as one moved from a platform that offers SQLite as a service.
+
+- **It is a server, not a file on a shared disk.** A SQLite file cannot be opened safely from several hosts, so one pod runs libSQL's server (`sqld`) with the file on its volume, and everything else reaches it over HTTP with a libSQL client. The pod and its volume are as PostgreSQL's: snapshots and putting one back work the same way.
+- **A service that uses it gets `<NAME>_URL` and `<NAME>_AUTH_TOKEN`,** and `SQLITE_URL` and `SQLITE_AUTH_TOKEN` when it is the only SQLite database the service uses. The address is `http://localhost:<port>` and is no secret; the token is. They are two variables because a libSQL client takes them apart.
+- **The server is given a key, not a password.** It checks tokens against the public half of an Ed25519 key pair; the tokens are signed with the private half, which never leaves the control plane. Both are worked out from the password the platform keeps for every database, so nothing more is stored. The console's read-only queries use a token the server lets only read.
+- **One server.** Read replicas, backups to a bucket, and the `fyrtal:data` interface for functions are not built for it; a spec that asks for the first two is refused with that reason. A function reaches it as it would any HTTP service.
+
 Object storage is the exception to "one machine": it is a separate shared service and does not belong to a project's host. It is not part of the MVP.
+
+## What the edge says about its load
+
+The edge holds no keys and answers nobody but the clients it routes, so it has no page to ask. It counts as it works: connections taken and open on each port, bytes each way, QUIC datagrams, and every connection it did not pass on, by reason (every slot taken, too many from one address, a name nothing serves, no pod answering). Every five seconds it writes those to `stats.json` beside its routes file, with how fast the main ones grew since the last time.
+
+The host's agent passes the file on with its own report, unless it is older than half a minute: an edge that has stopped leaves its last file behind. The control plane keeps the latest report of each edge and ten minutes of history in memory, as it does pods' usage, and `GET /v1/hosts` gives each host's and the sum of all. Nothing is stored: after a restart of the control plane the numbers are back within one round of reports, and the history starts again. With several control planes each has heard only from the hosts that report to it.
+
+Counters start at zero with each new edge process, so "since the edges started" is not "ever".
 
 ## Scheduling and control
 
@@ -523,12 +541,39 @@ A pod with no check and no port is healthy while its process is running. Health 
 
 ## Host failure
 
-1. The control plane notices a host has stopped reporting.
-2. It waits 10 minutes for the host to return. A reboot is faster than a restore and loses no data.
-3. It powers the server off through the provider's API and waits for confirmation. A host that only lost connectivity must not keep running a second copy of the database.
-4. It restores the project on the other host from the latest replicated snapshot and repoints the edge.
+**Built: noticing, routing around it, and telling people.**
 
-If the power-off cannot be confirmed, nothing is automatic: a person is alerted.
+- **A host that has not reported for 30 seconds is marked down.** That is recorded on the host (`down_since`), beside its state: cordoned and draining are a person's decisions, down is an observation.
+- **Its pods leave every address list.** All hosts are told to take in their lists and the edges' table again, so an edge on another host stops handing connections to the silent host's pods, and so do callers inside. A service with a pod on another host keeps answering. A service with all its pods on the silent host keeps its addresses, as with unhealthy pods: a caller that is refused learns more than one with nowhere to go.
+- **Whether a host is down is a state, not a question asked of the clock when a list happens to be made.** Before, a list made while a host was silent left its pods out and nothing made the list again when the host was back.
+- **The same happens the other way when it reports again.** Its pods return to the lists as they report healthy.
+- **People are told both times.** The operators, with the projects on the host and which of them have a service with no pod elsewhere; and the owners and developers of each of those projects, with which services are gone and which still answer. Both go by email and through hooks, at most once in ten minutes per host or project. The audit log has `host.down` and `host.back`.
+- **A pod on a down host shows as `lost`** in its project, whatever it last said.
+- **One instance of the control plane does this,** the one that leads, every five seconds.
+
+**Not built: recovery.** The steps below are the design.
+
+1. The control plane waits 10 minutes for the host to return. A reboot is faster than a restore and loses no data.
+2. It powers the server off through the provider's API and waits for confirmation. A host that only lost connectivity must not keep running a second copy of the database.
+3. It restores the project on the other host from the latest replicated snapshot and repoints the edge.
+
+If the power-off cannot be confirmed, nothing is automatic: a person is alerted. Until this exists, a down host's DNS record still sends visitors to its edge, and removing it is by hand.
+
+### What the operators are told
+
+What goes wrong with the installation itself is told to the owners of the organization that runs it, as notices like any other: by email where the installation sends email, and through that organization's hooks. Each also leaves a line in the control plane's log.
+
+| What | From | At most once in |
+|---|---|---|
+| A host stopped reporting, or reports again | the watch loop | 10 minutes per host |
+| A filesystem of a host is 85% full, and again at 95% | the host's reports | six hours, and one hour |
+| A host reports but its edge has stopped | the host's reports | 10 minutes per host |
+| An edge holds 80% of the connections it may on a port | the host's reports | an hour per host |
+| A database's backup failed | the job's end | an hour per database |
+| A public certificate has under 14 days left and its renewal failed | the watch loop, every 10 minutes | a day per hostname; the project's owners are told too |
+
+- **A host says how full its filesystems are** with every report: where pods live, where images are kept, the volume pool and the system's own, each filesystem once. The Hosts page shows them.
+- **What comes from reports is looked at when the report arrives,** by whichever instance of the control plane received it, and taken to the database at most every five minutes per subject, so a report every three seconds costs no query while nothing is wrong.
 
 ## Secrets
 

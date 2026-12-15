@@ -341,6 +341,9 @@ const SCHEMA: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS emails_waiting ON emails (next_try_at) WHERE state = 'waiting'",
     "ALTER TABLE organizations ADD COLUMN IF NOT EXISTS operator boolean NOT NULL DEFAULT false",
+    // Set while a host is not heard from: its pods are in no address list. Whether a
+    // host may take new work (`state`) is a person's decision; this one is an observation.
+    "ALTER TABLE hosts ADD COLUMN IF NOT EXISTS down_since timestamptz",
     // What an organization's projects may reserve together; NULL is no limit.
     "ALTER TABLE organizations ADD COLUMN IF NOT EXISTS cpu_quota double precision",
     "ALTER TABLE organizations ADD COLUMN IF NOT EXISTS memory_quota_mb bigint",

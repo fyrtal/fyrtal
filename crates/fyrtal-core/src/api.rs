@@ -1474,7 +1474,7 @@ pub(crate) async fn get_project(
     let pods = sqlx::query(
         "SELECT p.id, p.service, p.idx, p.revision, p.address, p.service_address, p.status, p.kind, p.state, p.leaving,
                 p.spec->'resources' AS resources,
-                h.name AS host, COALESCE(p.status_at > p.state_at, false) AS fresh,
+                h.name AS host, h.down_since IS NOT NULL AS host_down, COALESCE(p.status_at > p.state_at, false) AS fresh,
                 extract(epoch FROM now() - p.status_at)::double precision AS status_age
          FROM pods p JOIN hosts h ON h.id = p.host_id
          WHERE p.project_id = $1 AND p.state <> 'planned' ORDER BY p.kind, p.service, p.idx, p.id",
@@ -1492,6 +1492,7 @@ pub(crate) async fn get_project(
                 None => (r.get::<Option<Value>, _>("status"), r.get::<Option<f64>, _>("status_age")),
             };
             let field = |key: &str| status.as_ref().and_then(|s| s.get(key)).cloned().unwrap_or(Value::Null);
+            let host_down: bool = r.get("host_down");
             json!({
                 "id": id,
                 "service": r.get::<String, _>("service"),
@@ -1505,8 +1506,10 @@ pub(crate) async fn get_project(
                 "address": r.get::<String, _>("address"),
                 "service_address": r.get::<Option<String>, _>("service_address"),
                 // "pending" until the host's agent has reported on the pod.
-                "phase": if status.is_some() { field("phase") } else { json!("pending") },
-                "health": field("health"),
+                // "lost" while its host is not heard from: what it last said is no longer known to be so.
+                "phase": if host_down { json!("lost") } else if status.is_some() { field("phase") } else { json!("pending") },
+                "health": if host_down { json!("unknown") } else { field("health") },
+                "host_down": host_down,
                 "restarts": field("restarts"),
                 "last_exit_code": field("last_exit_code"),
                 "last_exit_reason": field("last_exit_reason"),

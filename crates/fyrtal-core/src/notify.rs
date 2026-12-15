@@ -67,6 +67,40 @@ pub fn project_link(project: &str) -> String {
     MAIL.get().map(|mail| mail.link(&format!("/#/projects/{project}"))).unwrap_or_default()
 }
 
+/// A link into the console, such as `/#/hosts`.
+pub fn console_link(path: &str) -> String {
+    MAIL.get().map(|mail| mail.link(path)).unwrap_or_default()
+}
+
+/// The organization that runs the installation: what goes wrong with the
+/// installation itself is told to its owners, by email and through its hooks.
+pub async fn operators(tx: &mut Transaction<'_, Postgres>) -> Result<Option<Uuid>, sqlx::Error> {
+    Ok(sqlx::query("SELECT id FROM organizations WHERE operator ORDER BY created_at LIMIT 1")
+        .fetch_optional(&mut **tx)
+        .await?
+        .map(|r| r.get(0)))
+}
+
+/// Tells the installation's operators. Always leaves a line in the control
+/// plane's own log, so an installation without email or hooks still says it somewhere.
+pub async fn tell_operators(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    minutes: i32,
+    subject: String,
+    body: String,
+) -> Result<bool, sqlx::Error> {
+    let Some(org) = operators(tx).await? else {
+        eprintln!("fyrtal-control: {subject} (no operator organization to tell)");
+        return Ok(false);
+    };
+    let told = tell(tx, org, key, minutes, Audience::Owners, subject.clone(), body).await?;
+    if told {
+        eprintln!("fyrtal-control: told the operators: {subject}");
+    }
+    Ok(told)
+}
+
 /// Sends a notice unless one with the same `key` went out for this organization
 /// within the last `minutes`. Returns whether it went anywhere.
 pub async fn tell(

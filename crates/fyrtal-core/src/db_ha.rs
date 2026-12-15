@@ -205,6 +205,8 @@ async fn replication_status(
 
         if phase == "running" {
             match db_spec.engine {
+                // One server and nothing replicating from it.
+                Engine::Sqlite => role = "primary".into(),
                 Engine::Postgres => {
                     let cmd = "psql -U app -d app -AtF '|' -c \"SELECT pg_is_in_recovery()\" && echo '---' && \
                                psql -U app -d app -AtF '|' -c \"SELECT COALESCE(application_name,''), COALESCE(client_addr::text,''), \
@@ -283,6 +285,7 @@ async fn replication_status(
 
         if phase == "running" {
             match db_spec.engine {
+                Engine::Sqlite => {}
                 Engine::Postgres => {
                     let cmd = "psql -U app -d app -AtF '|' -c \"SELECT pg_is_in_recovery(), \
                                COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())::bigint, 0), \
@@ -449,6 +452,7 @@ async fn promote_replica(
     // Step 2: promote the database engine in place on the surviving replica pod so its volume
     // becomes a clean read-write primary timeline before we swap `volume_overrides`.
     let promote_cmd = match db_spec.engine {
+        Engine::Sqlite => return Err(ApiError::new(StatusCode::CONFLICT, "a SQLite database has no read replicas to promote")),
         Engine::Postgres => {
             "RUN_AS='gosu postgres'; command -v gosu >/dev/null 2>&1 || RUN_AS='su-exec postgres'; \
              if [ \"$(psql -U app -d app -tAc 'SELECT pg_is_in_recovery()')\" = 't' ]; then \

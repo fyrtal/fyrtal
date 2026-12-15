@@ -446,7 +446,11 @@ pub fn diagnose(input: &DoctorInput<'_>) -> DoctorReport {
                 resource: Some(name.clone()),
                 title: format!("Database {name:?} has no off-host S3 backup"),
                 detail: "Local btrfs snapshots stay on the same host and will not survive a host disk failure.".into(),
-                remediation: format!("Configure databases.{name}.backup pointing to an S3 bucket."),
+                remediation: if db.engine == Engine::Sqlite {
+                    "Backups to a bucket are not built for SQLite yet; until they are, keep a copy of the data somewhere else.".to_string()
+                } else {
+                    format!("Configure databases.{name}.backup pointing to an S3 bucket.")
+                },
                 estimated_monthly_savings: None,
                 fix: None,
             });

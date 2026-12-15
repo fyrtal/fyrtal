@@ -504,9 +504,17 @@ impl Pods {
         });
     }
 
-    /// Whether the pod has no certificate yet or its certificate is due for renewal.
+    /// Whether the pod has no certificate yet, has one without its key, or its
+    /// certificate is due for renewal.
+    ///
+    /// The key is wiped when a pod stops while the certificate stays with the logs.
+    /// A pod started again under the same name, as after a failed deploy is tried
+    /// again, would otherwise look provided for and never be given a key.
     pub fn needs_certificate(&self, id: &str) -> bool {
         let cert = self.dir.join(id).join("tls/cert.pem");
+        if !self.dir.join(id).join("tls/key.pem").exists() {
+            return true;
+        }
         match fs::metadata(&cert).and_then(|m| m.modified()) {
             Ok(written) => written.elapsed().unwrap_or_default() > RENEW_CERTIFICATE_AFTER,
             Err(_) => true,

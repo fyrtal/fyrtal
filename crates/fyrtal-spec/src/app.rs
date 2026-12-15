@@ -570,6 +570,10 @@ pub enum Engine {
     Postgres,
     /// Redis, keeping its data: every write is appended to a file on the volume.
     Redis,
+    /// SQLite behind a server (libSQL's `sqld`), so that many pods can share one
+    /// database file. Applications reach it over HTTP with a libSQL client; nothing
+    /// but the server opens the file.
+    Sqlite,
 }
 
 impl Engine {
@@ -577,6 +581,7 @@ impl Engine {
         match self {
             Engine::Postgres => "postgres",
             Engine::Redis => "redis",
+            Engine::Sqlite => "sqlite",
         }
     }
 
@@ -584,6 +589,7 @@ impl Engine {
         match self {
             Engine::Postgres => DEFAULT_POSTGRES_VERSION,
             Engine::Redis => DEFAULT_REDIS_VERSION,
+            Engine::Sqlite => DEFAULT_SQLITE_VERSION,
         }
     }
 
@@ -591,6 +597,7 @@ impl Engine {
         match self {
             Engine::Postgres => POSTGRES_PORT,
             Engine::Redis => REDIS_PORT,
+            Engine::Sqlite => SQLITE_PORT,
         }
     }
 
@@ -599,14 +606,17 @@ impl Engine {
         match self {
             Engine::Postgres => POSTGRES_MOUNT,
             Engine::Redis => "/data",
+            Engine::Sqlite => "/var/lib/sqld",
         }
     }
 
-    /// The variable the engine's own pod finds its password in.
+    /// The variable the engine's own pod finds its password in. For SQLite it is the
+    /// key the server checks tokens against, not a password: see `Derived::SqliteAuthKey`.
     fn password_var(self) -> &'static str {
         match self {
             Engine::Postgres => "POSTGRES_PASSWORD",
             Engine::Redis => "REDIS_PASSWORD",
+            Engine::Sqlite => "SQLD_AUTH_JWT_KEY",
         }
     }
 
@@ -615,6 +625,15 @@ impl Engine {
         match self {
             Engine::Postgres => "DATABASE_URL",
             Engine::Redis => "REDIS_URL",
+            Engine::Sqlite => "SQLITE_URL",
+        }
+    }
+
+    /// The image the engine runs from when the spec names none.
+    pub fn stock_image(self, version: &str) -> String {
+        match self {
+            Engine::Postgres | Engine::Redis => format!("docker.io/library/{}:{version}", self.as_str()),
+            Engine::Sqlite => format!("ghcr.io/tursodatabase/libsql-server:{version}"),
         }
     }
 
@@ -623,6 +642,7 @@ impl Engine {
         match self {
             Engine::Postgres => "DATABASE_READ_URL",
             Engine::Redis => "REDIS_READ_URL",
+            Engine::Sqlite => "SQLITE_READ_URL",
         }
     }
 }
@@ -702,7 +722,7 @@ impl Database {
                 return Ok(format!("docker.io/pgvector/pgvector:pg{major}"));
             }
         }
-        Ok(format!("docker.io/library/{}:{}", self.engine.as_str(), self.version()))
+        Ok(self.engine.stock_image(self.version()))
     }
 }
 
@@ -892,6 +912,15 @@ pub const DATABASE_NAME: &str = "app";
 const POSTGRES_PORT: u16 = 5432;
 const REDIS_PORT: u16 = 6379;
 pub const DEFAULT_REDIS_VERSION: &str = "7";
+/// libSQL's server speaks HTTP here.
+pub const SQLITE_PORT: u16 = 8080;
+/// A version of libSQL's server, which is what `engine: sqlite` runs.
+pub const DEFAULT_SQLITE_VERSION: &str = "v0.24.33";
+/// In a SQLite database's own pod: tokens for the server beside it.
+pub const SQLITE_POD_TOKEN: &str = "FYRTAL_SQLITE_TOKEN";
+pub const SQLITE_POD_READ_TOKEN: &str = "FYRTAL_SQLITE_READ_TOKEN";
+/// The directory, below the mount point, the server keeps the database in.
+const SQLITE_DATA: &str = "/var/lib/sqld/data";
 const POSTGRES_MOUNT: &str = "/var/lib/postgresql/data";
 
 /// A volume a pod needs. It belongs to the project, not to the pod: pods come
@@ -921,6 +950,16 @@ pub enum Derived {
     /// `redis://default:<password>@<address>/0`, likewise. The user is named because
     /// Redis's own client does not sign in with a password alone in an address.
     RedisUrl { database: String, address: String },
+    /// What a SQLite database's server checks tokens against: the public half of a
+    /// key pair worked out from the database's password, in URL-safe base64.
+    SqliteAuthKey { database: String },
+    /// A token signed with the private half of that pair, which the server takes
+    /// as proof that the caller may read and, unless `read_only`, write.
+    SqliteToken {
+        database: String,
+        #[serde(default)]
+        read_only: bool,
+    },
     /// A value the platform keeps for the pod under this name, such as the
     /// address of the database an import copies from.
     Kept { name: String },
@@ -1120,11 +1159,23 @@ impl PodTemplate {
                     if env.contains_key(&var) || secrets.contains(&var) {
                         continue;
                     }
-                    secrets.push(var.clone());
                     let how = match engine {
                         Engine::Postgres => Derived::PostgresUrl { database: password_db.to_string(), address: addr.clone() },
                         Engine::Redis => Derived::RedisUrl { database: password_db.to_string(), address: addr.clone() },
+                        // A libSQL client takes the address and the token apart, so they come
+                        // as two variables: `<NAME>_URL`, which is no secret, and beside it
+                        // `<NAME>_AUTH_TOKEN`, which is.
+                        Engine::Sqlite => {
+                            let token_var = format!("{}_AUTH_TOKEN", var.strip_suffix("_URL").unwrap_or(&var));
+                            env.insert(var, format!("http://{addr}"));
+                            if !env.contains_key(&token_var) && !secrets.contains(&token_var) {
+                                secrets.push(token_var.clone());
+                                derived.insert(token_var, Derived::SqliteToken { database: password_db.to_string(), read_only: false });
+                            }
+                            continue;
+                        }
                     };
+                    secrets.push(var.clone());
                     derived.insert(var, how);
                 }
             } else {
@@ -1251,7 +1302,19 @@ impl PodTemplate {
 
         if let Some((database, engine)) = &self.database {
             secrets.push(engine.password_var().to_string());
-            derived.insert(engine.password_var().to_string(), Derived::DatabasePassword { database: database.clone() });
+            let how = match engine {
+                Engine::Postgres | Engine::Redis => Derived::DatabasePassword { database: database.clone() },
+                Engine::Sqlite => Derived::SqliteAuthKey { database: database.clone() },
+            };
+            derived.insert(engine.password_var().to_string(), how);
+            // The server's own pod holds a token of each kind as well, for what the
+            // console asks it: nothing that reaches a host's command line carries one.
+            if *engine == Engine::Sqlite {
+                for (var, read_only) in [(SQLITE_POD_TOKEN, false), (SQLITE_POD_READ_TOKEN, true)] {
+                    secrets.push(var.to_string());
+                    derived.insert(var.to_string(), Derived::SqliteToken { database: database.clone(), read_only });
+                }
+            }
         }
 
         let public_routes: Vec<pod::PublicRoute> = self
@@ -1609,6 +1672,17 @@ impl Application {
         for (name, db) in &s.databases {
             let at = format!("databases.{name}");
             check_resources(&mut p, &at, &db.resources);
+            if db.engine == Engine::Sqlite {
+                if db.read_replicas > 0 {
+                    p.push(format!("{at}.readReplicas is not built for SQLite yet; the database runs as one server"));
+                }
+                if db.backup.is_some() {
+                    p.push(format!("{at}.backup is not built for SQLite yet; the volume's snapshots still cover it"));
+                }
+                if !db.config.is_empty() {
+                    p.push(format!("{at}.config is for PostgreSQL and Redis; a SQLite database takes none"));
+                }
+            }
             if db.read_replicas > MAX_READ_REPLICAS {
                 p.push(format!("{at}.readReplicas must be between 0 and {MAX_READ_REPLICAS}"));
             }
@@ -1648,7 +1722,7 @@ impl Application {
                     p.push(format!("{at}.backup.retentionDays must be at least 1"));
                 }
                 if backup.point_in_time && db.engine != Engine::Postgres {
-                    p.push(format!("{at}.backup.pointInTime is for PostgreSQL; a Redis database is brought back from a dump"));
+                    p.push(format!("{at}.backup.pointInTime is for PostgreSQL; other databases are brought back from a dump or a snapshot"));
                 }
             }
             const RESERVED_DB_CONFIG: &[&str] = &[
@@ -2191,7 +2265,7 @@ impl Application {
         for (name, db) in &self.spec.databases {
             let image = db
                 .resolved_image()
-                .unwrap_or_else(|_| format!("docker.io/library/{}:{}", db.engine.as_str(), db.version()));
+                .unwrap_or_else(|_| db.engine.stock_image(db.version()));
             let memory_mb = memory_mb(&db.resources);
             let fingerprint = serde_json::json!({
                 "salt": salt,
@@ -2278,7 +2352,21 @@ impl Application {
                     ],
                     ["sh", "-c", "redis-cli --no-auth-warning -a \"$REDIS_PASSWORD\" ping | grep -q PONG"].map(String::from).to_vec(),
                 ),
+                // The image's own start: it hands the volume to the server's user, then
+                // runs the server as that user. One server and nothing replicating from
+                // it; whether it is healthy is asked over HTTP, below.
+                Engine::Sqlite => (
+                    vec![
+                        ("SQLD_NODE", "standalone".to_string()),
+                        ("SQLD_DB_PATH", SQLITE_DATA.to_string()),
+                        // Every address of the pod, as the other engines listen.
+                        ("SQLD_HTTP_LISTEN_ADDR", format!("[::]:{SQLITE_PORT}")),
+                    ],
+                    Vec::new(),
+                    Vec::new(),
+                ),
             };
+            let http_check = (db.engine == Engine::Sqlite).then(|| pod::HttpCheck { port: SQLITE_PORT, path: "/health".to_string() });
             let mut env: BTreeMap<String, String> = env.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
             let mut command = command;
             let mut kept = BTreeMap::new();
@@ -2362,7 +2450,7 @@ impl Application {
                 command,
                 env,
                 health: Some(pod::Health {
-                    http: None,
+                    http: http_check,
                     command: check,
                     interval_secs: 5,
                     timeout_secs: 5,
@@ -2398,6 +2486,8 @@ impl Application {
                     replica_fp = format!("{replica_fp}{}", serde_json::json!({ "volume_override": ov }));
                 }
                 let (r_env, r_cmd, r_check, r_files) = match db.engine {
+                    // Refused when the spec is checked: there is nothing to replicate to yet.
+                    Engine::Sqlite => continue,
                     Engine::Postgres => {
                         let tuning_args: String = pg_params
                             .as_ref()
@@ -2787,6 +2877,8 @@ impl Application {
         let (image, port) = match db.engine {
             Engine::Postgres => (format!("docker.io/library/postgres:{version}"), POSTGRES_PORT),
             Engine::Redis => (format!("docker.io/library/redis:{version}"), REDIS_PORT),
+            // Refused when the spec is checked: the tool cannot dump one yet.
+            Engine::Sqlite => return None,
         };
         let mut command = vec![pod::DBTOOL_PATH.to_string()];
         command.extend(args.iter().cloned());
@@ -2895,7 +2987,17 @@ impl Application {
                         self.pooler_primary(dep)
                             .and_then(|p| self.spec.databases.get(p).map(|db| (p, db.engine)))
                     });
-                if let Some((primary_db, engine)) = db_target {
+                if let Some((primary_db, Engine::Sqlite)) = db_target {
+                    // Reached as any HTTP service is, with a token beside the address:
+                    // there is no `fyrtal:data` interface for it yet.
+                    let prefix = env_prefix(dep);
+                    env.entry(format!("{prefix}_URL")).or_insert_with(|| format!("http://localhost:{local_port}"));
+                    let token_var = format!("{prefix}_AUTH_TOKEN");
+                    if !env.contains_key(&token_var) && !secrets.contains(&token_var) {
+                        derived.insert(token_var.clone(), Derived::SqliteToken { database: primary_db.to_string(), read_only: false });
+                        secrets.push(token_var);
+                    }
+                } else if let Some((primary_db, engine)) = db_target {
                     let prefix = env_prefix(dep);
                     let secret_name = format!("FYRTAL_DB_PASSWORD_{prefix}");
                     derived.insert(
@@ -2907,7 +3009,7 @@ impl Application {
                     }
                     let (user, database) = match engine {
                         Engine::Postgres => (DATABASE_USER.to_string(), DATABASE_NAME.to_string()),
-                        Engine::Redis => (String::new(), String::new()),
+                        Engine::Redis | Engine::Sqlite => (String::new(), String::new()),
                     };
                     databases.push(crate::func::DatabaseBinding {
                         name: dep.to_string(),
@@ -4068,6 +4170,61 @@ spec:
         assert!(matches!(web.derived.get("CACHE_URL"), Some(Derived::RedisUrl { .. })));
         assert!(matches!(web.derived.get("DATABASE_URL"), Some(Derived::PostgresUrl { database, .. }) if database == "main"));
         assert!(app.import_pod("p", 0, "cache", "1").is_none(), "copying in is for PostgreSQL");
+    }
+
+    const WITH_SQLITE: &str = "apiVersion: fyrtal/v1alpha1\nkind: Application\nmetadata: {name: p}\nspec:\n  zone: z\n  services:\n    web: {image: busybox, replicas: 3, uses: [main]}\n  databases:\n    main: {engine: sqlite, storage: 1Gi}\n";
+
+    #[test]
+    fn a_sqlite_database_is_a_server_that_many_pods_share() {
+        let app = Application::parse(WITH_SQLITE).unwrap();
+        let pods = app.pods("p", 0, &BTreeMap::new());
+        let db = pods.iter().find(|p| p.kind == PodKind::Database).unwrap();
+        assert_eq!(db.image, format!("ghcr.io/tursodatabase/libsql-server:{DEFAULT_SQLITE_VERSION}"));
+        assert_eq!(db.port, Some(8080));
+        assert_eq!(db.volume.as_ref().unwrap().mount, "/var/lib/sqld");
+        assert_eq!(db.env["SQLD_NODE"], "standalone");
+        assert_eq!(db.env["SQLD_DB_PATH"], "/var/lib/sqld/data");
+        // The image's own start; whether it is healthy is asked over HTTP.
+        assert!(db.command.is_empty());
+        let health = db.health.as_ref().unwrap();
+        assert!(health.command.is_empty());
+        assert_eq!(health.http, Some(pod::HttpCheck { port: 8080, path: "/health".into() }));
+        assert_eq!(pods.iter().filter(|p| p.service == "web").count(), 3);
+
+        let address: Ipv6Addr = "fd00::1".parse().unwrap();
+        let compiled = db.clone().into_pod_spec(address, address, |_, n| n.to_string());
+        // The server is given the key tokens are checked against, never a password.
+        assert_eq!(compiled.derived["SQLD_AUTH_JWT_KEY"], Derived::SqliteAuthKey { database: "main".into() });
+        assert_eq!(compiled.derived[SQLITE_POD_READ_TOKEN], Derived::SqliteToken { database: "main".into(), read_only: true });
+        assert!(!compiled.derived.values().any(|d| matches!(d, Derived::DatabasePassword { .. })));
+
+        let web = pods.iter().find(|p| p.service == "web").unwrap().clone().into_pod_spec(address, address, |_, n| n.to_string());
+        // The address is no secret; the token beside it is.
+        assert_eq!(web.spec.env["SQLITE_URL"], format!("http://localhost:{}", pod::LOCAL_PORT_FIRST));
+        assert_eq!(web.spec.env["MAIN_URL"], web.spec.env["SQLITE_URL"]);
+        for var in ["SQLITE_AUTH_TOKEN", "MAIN_AUTH_TOKEN"] {
+            assert_eq!(web.derived[var], Derived::SqliteToken { database: "main".into(), read_only: false });
+        }
+    }
+
+    #[test]
+    fn what_is_not_built_for_sqlite_is_refused_with_the_reason() {
+        let problems = |extra: &str| Application::parse(&WITH_SQLITE.replace("storage: 1Gi", &format!("storage: 1Gi, {extra}"))).unwrap_err().0.join("\n");
+        assert!(problems("readReplicas: 1").contains("readReplicas is not built for SQLite"));
+        assert!(problems("config: {a: b}").contains("config is for PostgreSQL and Redis"));
+        assert!(problems("pooler: {}").contains("pooler is for PostgreSQL"));
+        assert!(problems("extensions: [pgvector]").contains("extensions is for PostgreSQL"));
+    }
+
+    #[test]
+    fn a_function_using_sqlite_keeps_an_explicit_auth_token() {
+        let yaml = "apiVersion: fyrtal/v1alpha1\nkind: Application\nmetadata: {name: p}\nspec:\n  zone: z\n  functions:\n    api:\n      image: ghcr.io/example/api:1\n      uses: [main]\n      env: { MAIN_AUTH_TOKEN: custom }\n  databases:\n    main: {engine: sqlite, storage: 1Gi}\n";
+        let app = Application::parse(yaml).unwrap();
+        let funcs = app.compile_functions("p", &BTreeMap::new(), |_, n| n.to_string());
+        let api = funcs.iter().find(|f| f.spec.name == "api").unwrap();
+        assert_eq!(api.spec.env.get("MAIN_AUTH_TOKEN").map(String::as_str), Some("custom"));
+        assert!(!api.derived.contains_key("MAIN_AUTH_TOKEN"));
+        assert!(!api.spec.secrets.iter().any(|s| s == "MAIN_AUTH_TOKEN"));
     }
 
     #[test]

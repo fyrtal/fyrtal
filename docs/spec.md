@@ -154,8 +154,8 @@ Any job can also be started by hand, from its panel in the console.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `engine` | required | `postgres` or `redis` |
-| `version` | `17` for PostgreSQL, `7` for Redis | The engine's major version |
+| `engine` | required | `postgres`, `redis` or `sqlite` |
+| `version` | `17` for PostgreSQL, `7` for Redis, `v0.24.33` for SQLite | The engine's major version. For SQLite it is a version of libSQL's server, which serves the file |
 | `storage` | required | The size of the volume, such as `20Gi`. Raising it later is a change to the spec; lowering it is not something to rely on |
 | `resources` | `0.5` vCPU, `512Mi` | As for a service |
 | `backup` | none | Automated off-host S3 backups to any bucket in `spec.buckets`: `{ bucket, schedule?, prefix?, retentionDays? }` (default schedule `"0 2 * * *"` UTC) |

@@ -10,11 +10,11 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 - **Redis is not restored from the bucket.** Its dumps are there, but bringing one back is by hand; Redis is put back from its volume's snapshots.
 - **No download of a database dump** from the console. `fyrtal-dbtool` with the bucket's settings and the key fetches and decrypts any backup.
 - **Only databases keep files.** A service's disk is emptied on every restart and deploy. There are no volumes for ordinary services and no object storage. Anything a service must keep belongs in a database or in storage outside.
-- **PostgreSQL and Redis only.** Other stores can run as plain services, without a volume, which means without keeping their data.
+- **PostgreSQL, Redis and SQLite only.** Other stores can run as plain services, without a volume, which means without keeping their data.
 
 ## Availability
 
-- **A project runs on one host.** If that host fails, the project is down until it is brought up again. Several replicas of a service protect against a crashing process, not against a lost machine.
+- **A lost machine is noticed, not repaired.** When a machine stops answering, its pods are taken out of the routing within about half a minute and you are told which of your services are gone and which still answer. A service with replicas on another machine keeps answering. Nothing is moved or restored by itself: a service with all its pods on that machine, and any database there, is down until the machine is back or someone brings the project up elsewhere.
 - **A database is one instance.** There is no standby. Changing a database's settings or version restarts it, which interrupts connections for a moment.
 - **No autoscaling.** A service runs the number of replicas the spec says.
 
@@ -37,7 +37,7 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 
 - **Logs are kept on the host, for the console to show the latest lines.** There is no search and no long history unless you send them to a Loki of your own, which keeps them only as long as its pod lives.
 - **Nothing is known per request.** Fyrtal passes bytes and does not read them, so there are no status codes, paths or response times from the platform. Your application's own metrics can be scraped.
-- **Notices come by email only,** and only where the installation sends email. There is nothing for chat tools, and no way to choose which notices you get: all or none.
+- **No choice of which notices you get.** Notices go by email (where the installation sends email) and to any Slack or webhook URL configured under Organization → Alerts, all or none.
 
 ## Access
 

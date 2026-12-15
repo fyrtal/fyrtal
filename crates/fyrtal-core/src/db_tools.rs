@@ -152,6 +152,12 @@ async fn credentials(
     let (port, user_name, db_name) = match db_spec.engine {
         Engine::Postgres => (5432u16, Some("app"), Some("app")),
         Engine::Redis => (6379u16, None, None),
+        Engine::Sqlite => (fyrtal_spec::app::SQLITE_PORT, None, None),
+    };
+    // A SQLite database is entered with a token, not the password the token is made from.
+    let password = match db_spec.engine {
+        Engine::Sqlite => crate::sqlite::token(&password, false),
+        Engine::Postgres | Engine::Redis => password,
     };
     Ok(Json(json!({
         "project": name,
@@ -237,6 +243,63 @@ async fn overview(
     let (pod_id, host_id, host_name) = find_db_pod(&state, project_id, &database, false).await?;
 
     match db_spec.engine {
+        Engine::Sqlite => {
+            let failed = |why: String| ApiError::new(StatusCode::BAD_GATEWAY, format!("database overview failed: {why}"));
+            let asked = vec![
+                crate::sqlite::execute("SELECT sqlite_version()"),
+                crate::sqlite::execute("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"),
+                crate::sqlite::execute(
+                    "SELECT name, type FROM sqlite_schema WHERE type IN ('table', 'view') \
+                     AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE 'libsql\\_%' ESCAPE '\\' ORDER BY name LIMIT 100",
+                ),
+            ];
+            let results = crate::sqlite::ask(&state.requests, host_id, &pod_id, true, asked, 15).await.map_err(failed)?;
+            let first = |i: usize| -> ApiResult<String> {
+                let (_, rows, _) = results.get(i).map(crate::sqlite::rows_of).unwrap_or_else(|| Err("no answer".to_string())).map_err(failed)?;
+                Ok(rows.first().and_then(|r| r.first()).cloned().unwrap_or_default())
+            };
+            let version = first(0)?;
+            let size_bytes: u64 = first(1)?.parse().unwrap_or(0);
+            let (_, listed, _) = results.get(2).map(crate::sqlite::rows_of).unwrap_or_else(|| Err("no answer".to_string())).map_err(failed)?;
+            // Counting rows reads every table: done only while the whole database is small,
+            // and only for real tables (views can be expensive or recursive).
+            let table_indices: Vec<usize> = listed
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.get(1).map(String::as_str) == Some("table") && row.first().is_some())
+                .map(|(i, _)| i)
+                .collect();
+            let mut counts: Vec<Option<u64>> = vec![None; listed.len()];
+            if size_bytes <= 256 * 1024 * 1024 && !table_indices.is_empty() {
+                let asked = table_indices
+                    .iter()
+                    .map(|&i| crate::sqlite::execute(&format!("SELECT count(*) FROM {}", crate::sqlite::quoted(&listed[i][0]))))
+                    .collect();
+                if let Ok(counted) = crate::sqlite::ask(&state.requests, host_id, &pod_id, true, asked, 15).await {
+                    for (&i, r) in table_indices.iter().zip(counted.iter()) {
+                        counts[i] = crate::sqlite::rows_of(r)
+                            .ok()
+                            .and_then(|(_, rows, _)| rows.first().and_then(|r| r.first()).and_then(|n| n.parse().ok()));
+                    }
+                }
+            }
+            let tables: Vec<Value> = listed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    let name = row.first()?;
+                    Some(json!({ "schema": "main", "name": name, "kind": row.get(1), "rows_est": counts[i] }))
+                })
+                .collect();
+            Ok(Json(json!({
+                "project": name,
+                "database": database,
+                "engine": "sqlite",
+                "pod_id": pod_id,
+                "host": host_name,
+                "stats": { "version": version, "size_bytes": size_bytes, "tables": tables },
+            })))
+        }
         Engine::Postgres => {
             let sql = r#"SELECT json_build_object(
                 'version', current_setting('server_version'),
@@ -485,6 +548,31 @@ async fn run_query(
 
     let started = Instant::now();
     match db_spec.engine {
+        Engine::Sqlite => {
+            // A read-only query is asked with a token the server lets only read.
+            let answer = crate::sqlite::ask(&state.requests, host_id, &pod_id, body.read_only, vec![crate::sqlite::execute(query)], 20)
+                .await
+                .and_then(|results| results.first().map(crate::sqlite::rows_of).unwrap_or_else(|| Err("the database's server gave no answer".to_string())));
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let (columns, rows, affected) = match answer {
+                Ok(answer) => answer,
+                Err(error) => {
+                    return Ok(Json(json!({
+                        "ok": false, "engine": "sqlite", "read_only": body.read_only, "pod_id": pod_id, "duration_ms": duration_ms, "error": error,
+                    })))
+                }
+            };
+            let total_rows = rows.len();
+            let rows: Vec<Vec<String>> = rows.into_iter().take(MAX_RETURNED_ROWS).collect();
+            let mut answer = json!({
+                "ok": true, "engine": "sqlite", "read_only": body.read_only, "pod_id": pod_id, "duration_ms": duration_ms,
+                "columns": columns, "rows": rows, "row_count": total_rows, "truncated": total_rows > MAX_RETURNED_ROWS,
+            });
+            if columns.is_empty() {
+                answer["message"] = json!(format!("Done. {affected} row{} changed.", if affected == 1 { "" } else { "s" }));
+            }
+            Ok(Json(answer))
+        }
         Engine::Postgres => {
             let mut wrapped = String::from("SET statement_timeout = '15s';\n");
             if body.read_only {
@@ -1079,9 +1167,13 @@ async fn health_diagnostics(
 ) -> ApiResult<Json<Value>> {
     let (_, org) = user(&state, &headers, READ).await?;
     let (project_id, _, _, db_spec) = load_project_db(&state, org, &name, &database).await?;
+    if db_spec.engine == Engine::Sqlite {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "health diagnostics are for PostgreSQL and Redis databases"));
+    }
     let (pod_id, host_id, host_name) = find_db_pod(&state, project_id, &database, false).await?;
 
     match db_spec.engine {
+        Engine::Sqlite => unreachable!("answered above"),
         Engine::Postgres => {
             // Try enabling pg_stat_statements (succeeds immediately when shared_preload_libraries includes it).
             let sql_main = r#"SELECT json_build_object(

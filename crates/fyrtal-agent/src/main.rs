@@ -951,6 +951,47 @@ impl Agent {
         }
     }
 
+    /// How full the filesystems are that this host cannot do without: where
+    /// pods and their logs live, where images are kept, the volume pool and
+    /// the system's own. Several of these are often one filesystem, which is
+    /// then said once, under the first name.
+    fn disks(&self) -> Vec<Value> {
+        let mut places: Vec<(&str, PathBuf)> = vec![("pods", self.cli.state_dir.clone())];
+        if let Some(pool) = &self.cli.volume_pool {
+            places.push(("volumes", pool.clone()));
+        }
+        if let Some(pool) = &self.cli.rootfs_pool {
+            places.push(("images", pool.clone()));
+        }
+        places.push(("images", PathBuf::from("/var/lib/containers")));
+        places.push(("system", PathBuf::from("/")));
+        let mut seen: Vec<u64> = Vec::new();
+        let mut disks = Vec::new();
+        for (what, path) in places {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(dev) = fs::metadata(&path).map(|m| m.dev()) else {
+                continue;
+            };
+            if seen.contains(&dev) {
+                continue;
+            }
+            seen.push(dev);
+            if let Some((size_mb, used_mb)) = filesystem_mb(&path) {
+                disks.push(json!({ "what": what, "size_mb": size_mb, "used_mb": used_mb }));
+            }
+        }
+        disks
+    }
+
+    /// Reads what this host's edge last counted, from `<state dir>/edge/stats.json`.
+    /// An edge that has stopped leaves its last file behind, which says nothing
+    /// about now: a file older than half a minute is not passed on.
+    fn read_edge_stats(&self) -> Option<Value> {
+        let stats = load_json::<Value>(&self.cli.state_dir.join("edge").join("stats.json"))?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        (now.saturating_sub(stats.get("at")?.as_u64()?) <= 30).then_some(stats)
+    }
+
     /// Reads per-function status reported by `fyrtal-wasm` from `<wasm_runtime_dir>/status.json`.
     fn read_wasm_statuses(&self) -> Vec<Value> {
         let Some(status_doc) = load_json::<Value>(&self.cli.wasm_runtime_dir.join("status.json")) else {
@@ -1238,6 +1279,8 @@ impl Agent {
                 "agent_version": VERSION, "generation": generation, "edge_generation": edge_generation,
                 "wasm": self.wasm_enabled(),
                 "pods": statuses, "functions": fn_statuses, "volumes": volumes,
+                "edge": self.read_edge_stats(),
+                "disks": self.disks(),
             }))
             .timeout(Duration::from_secs(10))
             .send()
@@ -1247,6 +1290,21 @@ impl Agent {
         }
         self.renew_host_certificate().await
     }
+}
+
+/// The size of the filesystem `path` is on and how much of it is used, in MB.
+/// "Used" is what an unprivileged writer cannot have: the size less what is
+/// available to it, so space the filesystem keeps for root counts as used.
+fn filesystem_mb(path: &Path) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = st.f_frsize as u64;
+    let size = (st.f_blocks as u64).saturating_mul(unit) / (1024 * 1024);
+    let free = (st.f_bavail as u64).saturating_mul(unit) / (1024 * 1024);
+    (size > 0).then(|| (size, size.saturating_sub(free)))
 }
 
 /// Invokes a loaded function via `fyrtal-wasm`'s Unix domain control socket.

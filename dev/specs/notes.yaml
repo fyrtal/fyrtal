@@ -1,0 +1,38 @@
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: notes
+spec:
+  zone: dev-1
+  services:
+    # Three pods that share one SQLite database: each writes a line with its own
+    # name every few seconds. BusyBox has no libSQL client, so it speaks to the
+    # server as a client would, over HTTP with the token it was given.
+    writer:
+      image: docker.io/library/busybox:1.36
+      replicas: 3
+      command:
+        - sh
+        - -c
+        - |
+          ask() { wget -q -O - --header "Authorization: Bearer $SQLITE_AUTH_TOKEN" --header "Content-Type: application/json" --post-data "{\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":\"$1\"}},{\"type\":\"close\"}]}" "$SQLITE_URL/v2/pipeline"; }
+          while true; do
+            # Asked every time, so that a writer that started before the database did still gets its table.
+            ask "CREATE TABLE IF NOT EXISTS notes (pod TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP)" >/dev/null
+            case "$(ask "INSERT INTO notes (pod) VALUES ('$(hostname)')")" in
+              *'"type":"error"'*|'') echo "could not write a note" ;;
+              *) echo "wrote a note" ;;
+            esac
+            sleep 5
+          done
+      resources:
+        cpu: 0.1
+        memory: 128Mi
+      uses: [main]
+  databases:
+    main:
+      engine: sqlite
+      storage: 200Mi
+      resources:
+        cpu: 0.2
+        memory: 128Mi

@@ -605,6 +605,20 @@ async fn reap_jobs(tx: &mut Tx<'_>, project: Uuid) -> anyhow::Result<()> {
                     format!("A run of job {job} in project {name} failed: {message}.\n\nIts log is in the job's panel:\n\n{}", crate::notify::project_link(&name)),
                 )
                 .await?;
+                // A backup that fails is the installation's concern too: its operators answer for the data.
+                // Skip if the project already belongs to the operator organization (notified above).
+                if let Some(database) = job.strip_prefix("backup-") {
+                    if crate::notify::operators(tx).await? != Some(org) {
+                        crate::notify::tell_operators(
+                            tx,
+                            &format!("backup:{name}/{database}"),
+                            60,
+                            format!("the backup of database {database} of {name} failed"),
+                            format!("A backup of database {database} in project {name} failed: {message}.\n\n{}", crate::notify::project_link(&name)),
+                        )
+                        .await?;
+                    }
+                }
             }
         }
         // An import is over either way: the address it copied from, with its password, is not kept.

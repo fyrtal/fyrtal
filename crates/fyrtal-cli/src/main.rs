@@ -687,6 +687,8 @@ fn format_db_url(creds: &Value, addr: std::net::SocketAddr) -> Result<String> {
             Ok(format!("postgres://{user}:{password}@{host}:{port}/{db}"))
         }
         "redis" => Ok(format!("redis://:{password}@{host}:{port}")),
+        // What the server calls a password is a token, which libSQL's clients take from the address.
+        "sqlite" => Ok(format!("http://{host}:{port}?authToken={password}")),
         other => bail!("unsupported database engine {other:?}"),
     }
 }
@@ -1028,6 +1030,12 @@ async fn run(cli: Cli) -> Result<bool> {
                     ))
                     .await?;
                 let engine = creds["engine"].as_str().unwrap_or_default();
+                if engine == "sqlite" {
+                    bail!("`fyrtal db shell` is not built for SQLite yet; use `fyrtal db url {project} {database}` with a libSQL client");
+                }
+                if !matches!(engine, "postgres" | "redis") {
+                    bail!("unsupported database engine {engine:?}");
+                }
                 let password = creds["password"].as_str().ok_or_else(|| anyhow!("missing database password"))?;
                 let target = db_target_service(database, *replica);
                 let (bound, handle) = start_db_tunnel(api, project, &target, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0).await?;
@@ -1069,6 +1077,12 @@ async fn run(cli: Cli) -> Result<bool> {
                     ))
                     .await?;
                 let engine = creds["engine"].as_str().unwrap_or_default();
+                if engine == "sqlite" {
+                    bail!("`fyrtal db dump` is not built for SQLite yet; use `fyrtal db url {project} {database}` with a libSQL client");
+                }
+                if !matches!(engine, "postgres" | "redis") {
+                    bail!("unsupported database engine {engine:?}");
+                }
                 let password = creds["password"].as_str().ok_or_else(|| anyhow!("missing database password"))?;
                 let target = db_target_service(database, *replica);
                 let (bound, handle) = start_db_tunnel(api, project, &target, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0).await?;
@@ -1137,6 +1151,12 @@ async fn run(cli: Cli) -> Result<bool> {
                     ))
                     .await?;
                 let engine = creds["engine"].as_str().unwrap_or_default();
+                if engine == "sqlite" {
+                    bail!("`fyrtal db load` is not built for SQLite yet; use `fyrtal db url {project} {database}` with a libSQL client");
+                }
+                if !matches!(engine, "postgres" | "redis") {
+                    bail!("unsupported database engine {engine:?}");
+                }
                 let password = creds["password"].as_str().ok_or_else(|| anyhow!("missing database password"))?;
                 let (bound, handle) = start_db_tunnel(api, project, database, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0).await?;
 

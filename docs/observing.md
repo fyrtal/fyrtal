@@ -19,7 +19,7 @@ A pod that was stopped for using more memory than it reserved says so in words. 
 
 From a terminal, `fyrtal status PROJECT` and `fyrtal logs PROJECT SERVICE` give the same in text.
 
-A failed deploy, a failed job, a service that keeps stopping and a service whose public answers are 5% or more errors are also reported: by email where the installation sends it, and to Slack or any webhook an owner adds under Organization → Alerts. See [People and access](account.md).
+A failed deploy, a failed job, a service that keeps stopping, a service whose public answers are 5% or more errors, a machine under your pods that stopped answering and a certificate that cannot be renewed are also reported: by email where the installation sends it, and to Slack or any webhook an owner adds under Organization → Alerts. See [People and access](account.md).
 
 ## Metrics for your own Prometheus
 

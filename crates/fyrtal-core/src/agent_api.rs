@@ -581,7 +581,10 @@ async fn wanted(state: &AppState, host: Uuid, generation: i64) -> ApiResult<Valu
 
 /// The addresses that serve each service, on `port`.
 ///
-/// Only pods that are in use count, and of those the healthy ones. When none
+/// Only pods that are in use count, and of those the healthy ones on a host
+/// that is not down. Whether a host is down is a recorded state and not a
+/// question of the time, so that both ways it changes are told to every host
+/// (see `watch`): a list made while a host was silent is made again when it is back. When none
 /// of a service's pods is healthy, all of them are listed: a caller that is
 /// refused learns more than one that has nowhere to go.
 pub(crate) async fn serving(
@@ -594,7 +597,7 @@ pub(crate) async fn serving(
         "SELECT project_id, service, service_address, healthy FROM (
              SELECT p.project_id, p.service, p.service_address,
                     (COALESCE(p.status->>'health', '') = 'healthy'
-                     AND COALESCE(h.last_seen_at > now() - make_interval(secs => $2), false)) AS healthy,
+                     AND h.down_since IS NULL) AS healthy,
                     p.id AS sort_id
              FROM pods p JOIN hosts h ON h.id = p.host_id
              WHERE p.state = 'active' AND p.kind <> 'job' AND p.service_address IS NOT NULL AND {condition}
@@ -603,7 +606,7 @@ pub(crate) async fn serving(
                     -- A degraded function is loaded and serving; what it reports is a problem
                     -- with one of its certificates.
                     (COALESCE(p.status->>'health', 'healthy') IN ('healthy', 'degraded')
-                     AND COALESCE(h.last_seen_at > now() - make_interval(secs => $2), false)) AS healthy,
+                     AND h.down_since IS NULL) AS healthy,
                     p.id AS sort_id
              FROM functions p JOIN hosts h ON h.id = p.host_id
              WHERE p.state = 'active' AND p.service_address IS NOT NULL AND {condition}
@@ -611,7 +614,6 @@ pub(crate) async fn serving(
          ORDER BY s.sort_id"
     ))
     .bind(projects)
-    .bind(db::HOST_SEEN_WITHIN_SECS as f64)
     .fetch_all(&state.pool)
     .await?;
     let mut all: BTreeMap<(Uuid, String), Vec<(String, bool)>> = BTreeMap::new();
@@ -785,6 +787,8 @@ impl ProjectSecrets {
             Derived::PostgresUrl { database, address } => password(database)
                 .map(|pw| format!("postgres://{DATABASE_USER}:{pw}@{address}/{DATABASE_NAME}")),
             Derived::RedisUrl { database, address } => password(database).map(|pw| format!("redis://default:{pw}@{address}/0")),
+            Derived::SqliteAuthKey { database } => password(database).map(|pw| crate::sqlite::auth_key(pw)),
+            Derived::SqliteToken { database, read_only } => password(database).map(|pw| crate::sqlite::token(pw, *read_only)),
             Derived::Kept { name } => self.generated.get(name).cloned(),
             Derived::SecretAlias { secret } => self.set.get(secret).cloned(),
             Derived::BucketEndpoint { bucket } => self.buckets.get(bucket).map(|(ep, _, _)| ep.clone()),
@@ -880,6 +884,12 @@ struct StatusBody {
     volumes: Vec<Value>,
     #[serde(default)]
     wasm: Option<bool>,
+    /// What the host's edge last counted, if it runs one and it is alive.
+    #[serde(default)]
+    edge: Option<Value>,
+    /// The host's filesystems and how full they are.
+    #[serde(default)]
+    disks: Vec<Value>,
 }
 
 async fn status(
@@ -901,6 +911,9 @@ async fn status(
     .bind(body.wasm)
     .execute(&state.pool)
     .await?;
+    let edge_stopped = state.live.edge_reported(host, body.edge.as_ref());
+    state.live.disks_reported(host, &body.disks);
+    host_alerts(&state, host, edge_stopped, body.edge.as_ref()).await?;
     // Most reports only repeat what is known with new usage numbers; those stay
     // in memory. What changes a decision is written, in one statement for the host.
     let due = state.live.take_report(host, &body.pods);
@@ -1111,6 +1124,79 @@ async fn status(
     }
 
     Ok(Json(json!({ "recorded": recorded })))
+}
+
+/// How often a thing that stays wrong on a host is taken to the database, where
+/// the notice's own pause decides whether anyone is told again.
+const HOST_ALERT_RECHECK: Duration = Duration::from_secs(300);
+
+/// Tells the operators what a host's report shows to be wrong with the host
+/// itself: a filesystem filling up, an edge that stopped, an edge near the
+/// number of connections it may hold. Reports come every three seconds, and
+/// nearly all of them show nothing: those cost no query.
+async fn host_alerts(state: &AppState, host: Uuid, edge_stopped: bool, edge: Option<&Value>) -> ApiResult<()> {
+    // (key, pause in minutes, subject, body), the host's name still to be put in.
+    let mut alerts: Vec<(String, i32, String, String)> = Vec::new();
+    for disk in state.live.disks(host) {
+        let Some(pct) = crate::live::disk_pct(&disk).filter(|p| *p >= crate::live::DISK_WARN_PCT) else {
+            continue;
+        };
+        let what = disk["what"].as_str().unwrap_or_default().to_string();
+        let critical = pct >= crate::live::DISK_CRITICAL_PCT;
+        let level = if critical { "critical" } else { "warn" };
+        if !state.live.due(&format!("disk-{level}:{host}:{what}"), HOST_ALERT_RECHECK) {
+            continue;
+        }
+        let consequence = match what.as_str() {
+            "volumes" => "When it is full, databases on this host can no longer write and snapshots fail.",
+            "images" => "When it is full, new images cannot be pulled and deploys to this host fail.",
+            "pods" => "When it is full, pods on this host can no longer write their logs or start.",
+            _ => "When it is full, the host's own services stop working.",
+        };
+        alerts.push((
+            format!("disk-{level}:{{host}}:{what}"),
+            if critical { 60 } else { 360 },
+            format!("{}the {what} filesystem of host {{host}} is {pct:.0}% full", if critical { "CRITICAL: " } else { "" }),
+            format!(
+                "The filesystem that holds {what} on host {{host}} has {} MB of {} MB in use ({pct:.1}%).\n\n{consequence}",
+                disk["used_mb"], disk["size_mb"]
+            ),
+        ));
+    }
+    if edge_stopped {
+        alerts.push((
+            "edge-stopped:{host}".to_string(),
+            10,
+            "the edge of host {host} stopped".to_string(),
+            "Host {host} still reports, but its edge has written nothing for half a minute: the process has stopped or hangs. Connections that DNS sends to this host are not answered.\n\nOn the host: systemctl status fyrtal-edge".to_string(),
+        ));
+    }
+    if let Some(pct) = edge.and_then(crate::live::edge_full_pct).filter(|p| *p >= crate::live::EDGE_FULL_PCT) {
+        if state.live.due(&format!("edge-full:{host}"), HOST_ALERT_RECHECK) {
+            alerts.push((
+                "edge-full:{host}".to_string(),
+                60,
+                format!("the edge of host {{host}} holds {pct:.0}% of the connections it may"),
+                format!(
+                    "The edge of host {{host}} has {pct:.0}% of its {} connections on one port open. At the limit, new connections wait and then fail.\n\nMore hosts with an edge, or a higher --max-connections where the machine has the memory, make room.",
+                    edge.map(|e| e["max_connections"].clone()).unwrap_or_default()
+                ),
+            ));
+        }
+    }
+    if alerts.is_empty() {
+        return Ok(());
+    }
+    let mut tx = state.pool.begin().await?;
+    let name: String = sqlx::query("SELECT name FROM hosts WHERE id = $1").bind(host).fetch_one(&mut *tx).await?.get(0);
+    let link = crate::notify::console_link("/#/hosts");
+    for (key, minutes, subject, body) in alerts {
+        let fill = |text: String| text.replace("{host}", &name);
+        crate::notify::tell_operators(&mut tx, &fill(key), minutes, fill(subject), format!("{}\n\n{link}\n", fill(body))).await?;
+    }
+    tx.commit().await?;
+    crate::notify::wake();
+    Ok(())
 }
 
 /// Volume usage percentages that trigger proactive warning and critical alerts.

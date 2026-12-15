@@ -2,6 +2,8 @@
 //!
 //! A host is `active`, `cordoned` (keeps what it runs, takes nothing new) or
 //! `draining` (cordoned, and its projects are being moved to other hosts).
+//! Beside that, a host that has stopped reporting is marked down, which is
+//! an observation and not one of these states; see `watch`.
 //! Moving a project is a deploy like any other: its pods start on the new
 //! host, callers switch to them, and the old ones stop. A project with a
 //! volume cannot move this way, because its data is on the host; that needs
@@ -26,6 +28,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
         "SELECT h.id, h.pod_prefix, h.agent_version, h.generation, h.applied_generation,
                 h.applied_edge >= (SELECT value::bigint FROM platform WHERE key = 'edge_generation') AS edge_current,
                 extract(epoch FROM now() - h.last_seen_at)::double precision AS seen_ago,
+                extract(epoch FROM now() - h.down_since)::double precision AS down_for,
                 extract(epoch FROM h.created_at)::double precision AS created_at,
                 (SELECT count(*) FROM pods p WHERE p.host_id = h.id AND p.state <> 'planned') AS pods,
                 (SELECT count(*) FROM volumes v WHERE v.host_id = h.id) AS volumes
@@ -60,6 +63,9 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
                 "state": h.state,
                 "seen": h.seen,
                 "seen_secs_ago": extra.and_then(|r| r.get::<Option<f64>, _>("seen_ago")).map(f64::round),
+                // Set while the host is marked down: its pods are in no address list.
+                "down_secs": extra.and_then(|r| r.get::<Option<f64>, _>("down_for")).map(f64::round),
+                "disks": state.live.disks(h.id),
                 "agent_version": extra.map(|r| r.get::<String, _>("agent_version")),
                 "pod_prefix": extra.map(|r| r.get::<String, _>("pod_prefix")),
                 "registered_at": extra.map(|r| r.get::<f64, _>("created_at")),
@@ -72,6 +78,8 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
                 "volume_mb": { "sellable": h.sellable_volume_mb(), "reserved": h.reserved_volume_mb, "free": h.free_volume_mb() },
                 "pods": get_i("pods"),
                 "volumes": get_i("volumes"),
+                // What the host's edge last counted, if it runs one that is heard from.
+                "edge": state.live.edge(h.id),
                 "projects": projects.iter().filter(|p| p.get::<Uuid, _>("host_id") == h.id).map(|p| json!({
                     "name": p.get::<String, _>("name"),
                     "cpu": p.get::<f64, _>("cpu"),
@@ -83,7 +91,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
             })
         })
         .collect();
-    Ok(Json(json!({ "hosts": hosts })))
+    Ok(Json(json!({ "hosts": hosts, "edge": state.live.edges_total() })))
 }
 
 /// `cordon`, `uncordon` or `drain`.

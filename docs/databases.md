@@ -100,6 +100,28 @@ Redis here keeps its data: every write is appended to a file on the volume, so i
 - **When memory is full, writes are refused.** Three quarters of the pod's memory is Redis's own ceiling, and nothing is thrown away to make room. An application that expects Redis to forget its oldest entries will see errors instead.
 - Give it enough memory for everything you keep in it: `resources: {memory: 1Gi}`.
 
+## SQLite
+
+`engine: sqlite` is for an application written against SQLite whose data several pods must now share. A SQLite file cannot be opened safely from more than one machine, so the database is a server: one pod runs libSQL's server with the file on its volume, and your pods reach it over HTTP.
+
+```yaml
+databases:
+  main:
+    engine: sqlite
+    storage: 5Gi
+services:
+  web:
+    image: registry.example.com/web:1
+    replicas: 3
+    uses: [main]
+```
+
+- A service that uses it gets `MAIN_URL` and `MAIN_AUTH_TOKEN`, and `SQLITE_URL` and `SQLITE_AUTH_TOKEN` when it is the only SQLite database the service uses. Give both to a libSQL client: `createClient({ url: process.env.SQLITE_URL, authToken: process.env.SQLITE_AUTH_TOKEN })`. A library that opens a file, such as `better-sqlite3`, cannot be used.
+- Snapshots, putting one back, and the console's query window work as for PostgreSQL. `fyrtal db url` prints an address with its token for a client on your own machine.
+- To bring data in, make a dump with `sqlite3 old.db .dump` (or `wrangler d1 export` from Cloudflare D1) and run its statements through a libSQL client.
+- Not built yet: read replicas, backups to a bucket, and `fyrtal db shell`, `dump` and `load`. A spec that asks for replicas or a backup is refused and says so.
+- `version` is a version of libSQL's server, such as `v0.24.33`.
+
 ## What a database is not
 
 One server, on one machine, with no standby: losing the machine means restoring from the bucket onto a new one, not switching over. See [What Fyrtal does not do](limits.md).

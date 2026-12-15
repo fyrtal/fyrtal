@@ -1901,7 +1901,7 @@ spec:
 
 | Field | Type / Default | Meaning |
 |---|---|---|
-| `engine` | `postgres` \| `redis` | Database engine |
+| `engine` | `postgres` \| `redis` \| `sqlite` | Database engine. `sqlite` runs libSQL's server: pods that use it get `<NAME>_URL` (HTTP) and `<NAME>_AUTH_TOKEN`, and need a libSQL client; no `readReplicas`, `backup`, `pooler`, `extensions` or `config` |
 | `version` | string | Engine major/minor version (e.g. `"17"`, `"7"`) |
 | `storage` | string (e.g. `10Gi`) | Persistent btrfs volume quota |
 | `resources` | `{{ cpu, memory }}` | CPU & RAM reservation (Postgres auto-tunes `shared_buffers`, `work_mem`, etc.) |
