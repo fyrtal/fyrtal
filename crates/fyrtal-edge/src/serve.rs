@@ -21,6 +21,7 @@ use tokio::time::timeout;
 use crate::http;
 use crate::proxy::proxy_v2_header;
 use crate::sni::{Sni, SniReader, MAX_HELLO};
+use crate::stats::{self, Open, STATS};
 use crate::table::{LocalPrefix, Routes};
 
 /// The TLS alert `unrecognized_name` as a complete record: fatal, code 112.
@@ -228,8 +229,10 @@ pub async fn serve_tls_drainable(
     mut shutdown: watch::Receiver<bool>,
     active: Arc<ActiveConns>,
 ) {
-    while let Some((slot, client, peer)) = accept_until(&listener, &slots, &mut shutdown).await {
+    while let Some((slot, client, peer)) = accept_until(&listener, &slots, &mut shutdown, &STATS.tls_limit_waits).await {
+        stats::add(&STATS.tls_accepted, 1);
         let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
+            stats::add(&STATS.tls_refused_per_ip, 1);
             drop(client);
             drop(slot);
             continue;
@@ -237,6 +240,7 @@ pub async fn serve_tls_drainable(
         let routes = routes.clone();
         let guard = active.track();
         tokio::spawn(async move {
+            let _open = Open::new(&STATS.tls_open);
             pass_through(client, peer, &routes, limits, local).await;
             drop(guard);
             drop(ip_permit);
@@ -248,7 +252,9 @@ pub async fn serve_tls_drainable(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             break;
         };
+        stats::add(&STATS.tls_accepted, 1);
         let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
+            stats::add(&STATS.tls_refused_per_ip, 1);
             drop(client);
             drop(slot);
             continue;
@@ -256,6 +262,7 @@ pub async fn serve_tls_drainable(
         let routes = routes.clone();
         let guard = active.track();
         tokio::spawn(async move {
+            let _open = Open::new(&STATS.tls_open);
             pass_through(client, peer, &routes, limits, local).await;
             drop(guard);
             drop(ip_permit);
@@ -298,8 +305,10 @@ pub async fn serve_http_drainable(
     mut shutdown: watch::Receiver<bool>,
     active: Arc<ActiveConns>,
 ) {
-    while let Some((slot, client, peer)) = accept_until(&listener, &slots, &mut shutdown).await {
+    while let Some((slot, client, peer)) = accept_until(&listener, &slots, &mut shutdown, &STATS.http_limit_waits).await {
+        stats::add(&STATS.http_accepted, 1);
         let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
+            stats::add(&STATS.http_refused_per_ip, 1);
             drop(client);
             drop(slot);
             continue;
@@ -307,6 +316,7 @@ pub async fn serve_http_drainable(
         let routes = routes.clone();
         let guard = active.track();
         tokio::spawn(async move {
+            let _open = Open::new(&STATS.http_open);
             answer_http(client, &routes, limits).await;
             drop(guard);
             drop(ip_permit);
@@ -317,7 +327,9 @@ pub async fn serve_http_drainable(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             break;
         };
+        stats::add(&STATS.http_accepted, 1);
         let Some(ip_permit) = per_ip.acquire(peer.ip()) else {
+            stats::add(&STATS.http_refused_per_ip, 1);
             drop(client);
             drop(slot);
             continue;
@@ -325,6 +337,7 @@ pub async fn serve_http_drainable(
         let routes = routes.clone();
         let guard = active.track();
         tokio::spawn(async move {
+            let _open = Open::new(&STATS.http_open);
             answer_http(client, &routes, limits).await;
             drop(guard);
             drop(ip_permit);
@@ -351,19 +364,27 @@ fn drain_queued(listener: &TcpListener) -> Vec<(TcpStream, SocketAddr)> {
 
 /// Waits for a free slot, then for a connection to fill it, exiting immediately
 /// when `shutdown` becomes `true` so the listening socket is closed right away.
+/// `waits` counts the times no slot was free: the edge was as full as it may be.
 async fn accept_until(
     listener: &TcpListener,
     slots: &Arc<Semaphore>,
     shutdown: &mut watch::Receiver<bool>,
+    waits: &AtomicU64,
 ) -> Option<(OwnedSemaphorePermit, TcpStream, SocketAddr)> {
     if *shutdown.borrow() {
         return None;
     }
-    let slot = tokio::select! {
-        res = slots.clone().acquire_owned() => res.ok()?,
-        _ = shutdown.changed() => {
-            if *shutdown.borrow() { return None; }
-            slots.clone().acquire_owned().await.ok()?
+    let slot = match slots.clone().try_acquire_owned() {
+        Ok(slot) => slot,
+        Err(_) => {
+            stats::add(waits, 1);
+            tokio::select! {
+                res = slots.clone().acquire_owned() => res.ok()?,
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() { return None; }
+                    slots.clone().acquire_owned().await.ok()?
+                }
+            }
         }
     };
     loop {
@@ -395,9 +416,15 @@ async fn pass_through(mut client: TcpStream, peer: SocketAddr, routes: &Routes, 
     let _ = client.set_nodelay(true);
     let (hello, name) = match timeout(limits.hello, read_hello(&mut client)).await {
         Ok(Hello::Named { bytes, name }) => (bytes, name),
-        Ok(Hello::Unusable) => return refuse(client).await,
+        Ok(Hello::Unusable) => {
+            stats::add(&STATS.tls_no_name, 1);
+            return refuse(client).await;
+        }
         // Gone, or too slow: there is nobody worth telling.
-        Ok(Hello::Closed) | Err(_) => return,
+        Ok(Hello::Closed) | Err(_) => {
+            stats::add(&STATS.tls_hello_failed, 1);
+            return;
+        }
     };
     // The table is let go of here so that a long connection does not keep an old one alive.
     let (found, key) = {
@@ -405,9 +432,11 @@ async fn pass_through(mut client: TcpStream, peer: SocketAddr, routes: &Routes, 
         (table.backends_preferring(&name, local_prefix), table.key().map(<[u8]>::to_vec))
     };
     let Some(backends) = found else {
+        stats::add(&STATS.tls_unknown_host, 1);
         return refuse(client).await;
     };
     let Some(mut backend) = connect_first(&backends, limits.connect).await else {
+        stats::add(&STATS.tls_backend_failed, 1);
         return;
     };
     let mut opening = proxy_v2_header(peer, local);
@@ -417,8 +446,12 @@ async fn pass_through(mut client: TcpStream, peer: SocketAddr, routes: &Routes, 
     }
     opening.extend_from_slice(&hello);
     if !matches!(timeout(limits.connect, backend.write_all(&opening)).await, Ok(Ok(()))) {
+        stats::add(&STATS.tls_backend_failed, 1);
         return;
     }
+    stats::add(&STATS.tls_proxied, 1);
+    // The greeting is the first of what the client sent.
+    stats::add(&STATS.bytes_in, hello.len() as u64);
     // Either side closing, failing, or sitting idle ends the connection.
     copy_with_idle_timeout(client, backend, IDLE_TIMEOUT).await;
 }
@@ -494,6 +527,7 @@ async fn copy_bidirectional_64k(a: TcpStream, b: TcpStream, activity: Arc<Activi
                     break;
                 }
                 Ok(n) => {
+                    stats::add(&STATS.bytes_in, n as u64);
                     act1.touch();
                     if bw.write_all(&buf[..n]).await.is_err() {
                         break;
@@ -513,6 +547,7 @@ async fn copy_bidirectional_64k(a: TcpStream, b: TcpStream, activity: Arc<Activi
                     break;
                 }
                 Ok(n) => {
+                    stats::add(&STATS.bytes_out, n as u64);
                     act2.touch();
                     if aw.write_all(&buf[..n]).await.is_err() {
                         break;
@@ -530,13 +565,13 @@ async fn copy_bidirectional_64k(a: TcpStream, b: TcpStream, activity: Arc<Activi
 async fn splice_bidirectional(a: TcpStream, b: TcpStream, activity: Arc<Activity>) {
     let a = Arc::new(a);
     let b = Arc::new(b);
-    let a_to_b = splice_one_way(a.clone(), b.clone(), activity.clone());
-    let b_to_a = splice_one_way(b, a, activity);
+    let a_to_b = splice_one_way(a.clone(), b.clone(), activity.clone(), &STATS.bytes_in);
+    let b_to_a = splice_one_way(b, a, activity, &STATS.bytes_out);
     tokio::join!(a_to_b, b_to_a);
 }
 
 #[cfg(target_os = "linux")]
-async fn splice_one_way(src: Arc<TcpStream>, dst: Arc<TcpStream>, activity: Arc<Activity>) {
+async fn splice_one_way(src: Arc<TcpStream>, dst: Arc<TcpStream>, activity: Arc<Activity>, moved: &'static AtomicU64) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let mut fds = [-1i32; 2];
@@ -621,6 +656,7 @@ async fn splice_one_way(src: Arc<TcpStream>, dst: Arc<TcpStream>, activity: Arc<
                 Ok(0) => return,
                 Ok(n) => {
                     buffered -= n;
+                    stats::add(moved, n as u64);
                     activity.touch();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,

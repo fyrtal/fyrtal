@@ -29,6 +29,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
+use crate::stats::{self, STATS};
 use crate::sni::{self, Sni};
 use crate::table::{LocalPrefix, Routes};
 
@@ -645,6 +646,8 @@ pub async fn serve_quic_shared(
                 if n == 0 {
                     continue;
                 }
+                stats::add(&STATS.quic_in, 1);
+                stats::add(&STATS.quic_bytes_in, n as u64);
                 let pkt = &pub_buf[..n];
                 let table = routes.current();
                 let Some(key) = table.key() else {
@@ -656,20 +659,25 @@ pub async fn serve_quic_shared(
                     if let Some(pod_ip) = decode_scid(dcid, key) {
                         if let Some(backend) = table.backend_for_ip(pod_ip) {
                             let wrapped = wrap_envelope(client, key, now_secs(), pkt);
-                            let _ = backend_sock.send_to(&wrapped, backend).await;
+                            if backend_sock.send_to(&wrapped, backend).await.is_ok() {
+                                stats::add(&STATS.quic_forwarded, 1);
+                            }
                             continue;
                         }
                     }
                     // 2. Cached client-chosen Initial DCID (follow-up packets before SCID switch).
                     if let Some(backend) = dcid_cache.get(dcid) {
                         let wrapped = wrap_envelope(client, key, now_secs(), pkt);
-                        let _ = backend_sock.send_to(&wrapped, backend).await;
+                        if backend_sock.send_to(&wrapped, backend).await.is_ok() {
+                            stats::add(&STATS.quic_forwarded, 1);
+                        }
                         continue;
                     }
                 }
 
                 // 3. Initial packet path: rate-limit, decrypt Initial with public salt, extract SNI.
                 if !limiter.allow(client.ip()) {
+                    stats::add(&STATS.quic_rate_limited, 1);
                     continue;
                 }
                 let Some(parsed) = extract_initial_crypto(pkt) else {
@@ -687,7 +695,9 @@ pub async fn serve_quic_shared(
                         let now = now_secs();
                         for buffered in packets {
                             let wrapped = wrap_envelope(client, key, now, &buffered);
-                            let _ = backend_sock.send_to(&wrapped, backend).await;
+                            if backend_sock.send_to(&wrapped, backend).await.is_ok() {
+                                stats::add(&STATS.quic_forwarded, 1);
+                            }
                         }
                     }
                     InitialFeed::NeedMore | InitialFeed::Drop => {}
@@ -707,7 +717,10 @@ pub async fn serve_quic_shared(
                         (true, SocketAddr::V4(v4)) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
                         _ => client,
                     };
-                    let _ = public_sock.send_to(payload, target).await;
+                    if public_sock.send_to(payload, target).await.is_ok() {
+                        stats::add(&STATS.quic_out, 1);
+                        stats::add(&STATS.quic_bytes_out, payload.len() as u64);
+                    }
                 }
             }
         }

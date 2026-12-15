@@ -46,6 +46,10 @@ struct Cli {
     /// Address for plain HTTP: ACME challenges and redirects to HTTPS
     #[arg(long, env = "FYRTAL_EDGE_HTTP_LISTEN", default_value = "[::]:80")]
     http_listen: SocketAddr,
+    /// Where to write what the edge has counted, every few seconds, for the host's
+    /// agent to pass on. Beside the routes file unless said otherwise.
+    #[arg(long, env = "FYRTAL_EDGE_STATS")]
+    stats: Option<std::path::PathBuf>,
     /// Connections served at once on each listener; more wait their turn
     #[arg(long, env = "FYRTAL_EDGE_MAX_CONNECTIONS", default_value_t = 20000)]
     max_connections: usize,
@@ -114,6 +118,7 @@ async fn main() -> Result<()> {
     // The table is loaded before the first connection is accepted, so a
     // restart or reload does not turn away names that are in the file.
     let routes = Routes::default();
+    let stats_path = cli.stats.clone().unwrap_or_else(|| cli.routes.with_file_name("stats.json"));
     let mut watcher = Watcher::new(cli.routes, routes.clone());
     watcher.poll().await;
     let watcher_task = tokio::spawn(watcher.run(RELOAD_EVERY));
@@ -164,6 +169,14 @@ async fn main() -> Result<()> {
         }
     }
 
+    let about = fyrtal_edge::stats::About {
+        started_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        max_connections,
+        workers,
+        http3: h3_active,
+    };
+    let stats_task = tokio::spawn(fyrtal_edge::stats::write_every(stats_path, about, routes.clone(), shutdown_tx.subscribe()));
+
     // Tell systemd (if Type=notify) and any parent process (if SIGUSR2 reload) we are live.
     signal_parent_ready();
     sd_notify("READY=1\n");
@@ -208,6 +221,8 @@ async fn main() -> Result<()> {
     let _ = shutdown_tx.send(true);
     while accept_tasks.join_next().await.is_some() {}
     watcher_task.abort();
+    // The replacement, if there is one, writes the file from here on.
+    let _ = stats_task.await;
 
     let remaining = active.count();
     if remaining > 0 && drain_secs > 0 {

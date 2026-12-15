@@ -96,6 +96,15 @@ pub struct Table {
 }
 
 impl Table {
+    /// How many names the table routes.
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
     /// Reads a table from the contents of a routes file.
     ///
     /// One bad host name or backend address fails the whole file. The writer

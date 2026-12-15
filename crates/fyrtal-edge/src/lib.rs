@@ -18,6 +18,7 @@ pub mod proxy;
 pub mod quic;
 pub mod serve;
 pub mod sni;
+pub mod stats;
 pub mod table;
 
 /// Longest host name DNS allows, in bytes.
