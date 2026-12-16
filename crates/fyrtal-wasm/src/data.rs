@@ -34,6 +34,7 @@ wasmtime::component::bindgen!({
 
 pub use fyrtal::data::postgres::{Host as PostgresHost, QueryResult};
 pub use fyrtal::data::redis::{Host as RedisHost, Value as RedisValue};
+pub use fyrtal::data::sqlite::{Host as SqliteHost, QueryResult as SqliteQueryResult};
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Largest whole result of one query or command: every row, or every element of a reply.
@@ -90,11 +91,15 @@ impl DataBindings {
         }
     }
 
-    /// Registers both `fyrtal:data/postgres` and `fyrtal:data/redis` into a Wasmtime `Linker`.
-    pub fn add_to_linker<T: PostgresHost + RedisHost + Send + 'static>(linker: &mut Linker<T>) -> Result<()> {
+    /// Registers `fyrtal:data/postgres`, `fyrtal:data/redis`, and `fyrtal:data/sqlite` into a Wasmtime `Linker`.
+    pub fn add_to_linker<T: PostgresHost + RedisHost + SqliteHost + Send + 'static>(
+        linker: &mut Linker<T>,
+    ) -> Result<()> {
         fyrtal::data::postgres::add_to_linker::<T, wasmtime::component::HasSelf<T>>(linker, |s| s)
             .map_err(|e| anyhow!("{e:#}"))?;
         fyrtal::data::redis::add_to_linker::<T, wasmtime::component::HasSelf<T>>(linker, |s| s)
+            .map_err(|e| anyhow!("{e:#}"))?;
+        fyrtal::data::sqlite::add_to_linker::<T, wasmtime::component::HasSelf<T>>(linker, |s| s)
             .map_err(|e| anyhow!("{e:#}"))?;
         Ok(())
     }
@@ -642,4 +647,209 @@ async fn redis_read_value<S: AsyncRead + Unpin>(reader: &mut BufReader<S>, budge
         }
         other => bail!("unexpected RESP type byte {other:?}"),
     }
+}
+
+impl DataBindings {
+    /// Runs a parameterized SQL statement against a SQLite (libSQL `sqld`) binding over mTLS.
+    pub async fn sqlite_query(
+        &self,
+        binding: &str,
+        sql: &str,
+        params: &[Option<String>],
+    ) -> Result<SqliteQueryResult> {
+        tokio::time::timeout(self.timeout, self.sqlite_query_inner(binding, sql, params))
+            .await
+            .map_err(|_| anyhow!("sqlite query timed out after {:?}", self.timeout))?
+    }
+
+    async fn sqlite_query_inner(
+        &self,
+        binding: &str,
+        sql: &str,
+        params: &[Option<String>],
+    ) -> Result<SqliteQueryResult> {
+        let (mut stream, target) = self.dial_mtls(binding, "sqlite").await?;
+        let args: Vec<serde_json::Value> = params
+            .iter()
+            .map(|p| match p {
+                Some(s) => serde_json::json!({ "type": "text", "value": s }),
+                None => serde_json::json!({ "type": "null" }),
+            })
+            .collect();
+        let stmt = if args.is_empty() {
+            serde_json::json!({ "sql": sql })
+        } else {
+            serde_json::json!({ "sql": sql, "args": args })
+        };
+        let payload = serde_json::json!({
+            "requests": [
+                { "type": "execute", "stmt": stmt },
+                { "type": "close" }
+            ]
+        })
+        .to_string();
+
+        let req = format!(
+            "POST /v2/pipeline HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer {}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {}",
+            target.password,
+            payload.len(),
+            payload
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                        bail!("sqlite response exceeded {} bytes", MAX_RESPONSE_BYTES);
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos);
+                            if let Ok(head) = std::str::from_utf8(&raw[..pos]) {
+                                content_len = head.lines().find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                                });
+                            }
+                        }
+                    }
+                    if let (Some(sep), Some(len)) = (header_end, content_len) {
+                        if raw.len() >= sep + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && header_end.is_some() => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let sep = header_end
+            .ok_or_else(|| anyhow!("sqlite server returned an incomplete HTTP response"))?;
+        let head = std::str::from_utf8(&raw[..sep]).context("sqlite HTTP response headers")?;
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let is_chunked = head.lines().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.starts_with("transfer-encoding:") && low.contains("chunked")
+        });
+        let body_bytes = if is_chunked {
+            decode_http_chunked(&raw[sep + 4..])?
+        } else {
+            raw[sep + 4..].to_vec()
+        };
+        let body_str = std::str::from_utf8(&body_bytes).context("sqlite HTTP response body")?;
+        if status != 200 {
+            let msg = serde_json::from_str::<serde_json::Value>(body_str)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| body_str.trim().to_string());
+            bail!("sqlite server returned HTTP {status}: {msg}");
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(body_str).context("parsing sqlite Hrana response")?;
+        let first = parsed["results"]
+            .as_array()
+            .and_then(|a| a.first())
+            .ok_or_else(|| anyhow!("sqlite response missing results"))?;
+        if first["type"] != "ok" {
+            let msg = first["error"]["message"]
+                .as_str()
+                .unwrap_or("sqlite statement failed");
+            bail!("{msg}");
+        }
+        let result = &first["response"]["result"];
+        let columns: Vec<String> = result["cols"]
+            .as_array()
+            .map(|cols| {
+                cols.iter()
+                    .map(|c| c["name"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut total_bytes = 0usize;
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        if let Some(raw_rows) = result["rows"].as_array() {
+            for r in raw_rows {
+                let mut out_row = Vec::new();
+                if let Some(cells) = r.as_array() {
+                    for cell in cells {
+                        let val = match cell["type"].as_str() {
+                            Some("null") | None => None,
+                            Some("blob") => Some(cell["base64"].as_str().unwrap_or_default().to_string()),
+                            _ => Some(match &cell["value"] {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            }),
+                        };
+                        if let Some(s) = &val {
+                            total_bytes = total_bytes.saturating_add(s.len());
+                            if total_bytes > MAX_RESULT_BYTES {
+                                bail!("sqlite result exceeded {MAX_RESULT_BYTES} bytes");
+                            }
+                        }
+                        out_row.push(val);
+                    }
+                }
+                rows.push(out_row);
+            }
+        }
+        let rows_affected = result["affected_row_count"].as_u64().unwrap_or(0);
+        Ok(SqliteQueryResult {
+            columns,
+            rows,
+            rows_affected,
+        })
+    }
+}
+
+fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&data[..pos])
+            .context("invalid chunk size")?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).context("parsing hex chunk size")?;
+        data = &data[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size {
+            bail!("truncated HTTP chunk");
+        }
+        if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
+            bail!("chunked sqlite response exceeded {} bytes", MAX_RESPONSE_BYTES);
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    Ok(out)
 }

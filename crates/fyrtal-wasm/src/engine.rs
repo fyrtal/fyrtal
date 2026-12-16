@@ -138,6 +138,7 @@ impl WasmEngine {
             + wasmtime_wasi_http::WasiHttpView
             + crate::data::PostgresHost
             + crate::data::RedisHost
+            + crate::data::SqliteHost
             + Send
             + 'static,
     >(

@@ -11,6 +11,8 @@
 //!
 //! The address and the token come from `FYRTAL_URL` and `FYRTAL_TOKEN`.
 
+mod sqlite;
+
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -1030,15 +1032,19 @@ async fn run(cli: Cli) -> Result<bool> {
                     ))
                     .await?;
                 let engine = creds["engine"].as_str().unwrap_or_default();
-                if engine == "sqlite" {
-                    bail!("`fyrtal db shell` is not built for SQLite yet; use `fyrtal db url {project} {database}` with a libSQL client");
-                }
-                if !matches!(engine, "postgres" | "redis") {
+                if !matches!(engine, "postgres" | "redis" | "sqlite") {
                     bail!("unsupported database engine {engine:?}");
                 }
                 let password = creds["password"].as_str().ok_or_else(|| anyhow!("missing database password"))?;
                 let target = db_target_service(database, *replica);
                 let (bound, handle) = start_db_tunnel(api, project, &target, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0).await?;
+
+                if engine == "sqlite" {
+                    let url = format!("http://{bound}");
+                    let ok = sqlite::shell(&url, password).await;
+                    handle.abort();
+                    return ok;
+                }
 
                 let mut cmd = match engine {
                     "postgres" => {
@@ -1077,15 +1083,20 @@ async fn run(cli: Cli) -> Result<bool> {
                     ))
                     .await?;
                 let engine = creds["engine"].as_str().unwrap_or_default();
-                if engine == "sqlite" {
-                    bail!("`fyrtal db dump` is not built for SQLite yet; use `fyrtal db url {project} {database}` with a libSQL client");
-                }
-                if !matches!(engine, "postgres" | "redis") {
+                if !matches!(engine, "postgres" | "redis" | "sqlite") {
                     bail!("unsupported database engine {engine:?}");
                 }
                 let password = creds["password"].as_str().ok_or_else(|| anyhow!("missing database password"))?;
                 let target = db_target_service(database, *replica);
                 let (bound, handle) = start_db_tunnel(api, project, &target, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0).await?;
+
+                if engine == "sqlite" {
+                    let url = format!("http://{bound}");
+                    let res = sqlite::dump(&url, password, output.as_deref()).await;
+                    handle.abort();
+                    res?;
+                    return Ok(true);
+                }
 
                 let mut cmd = match engine {
                     "postgres" => {
@@ -1151,14 +1162,20 @@ async fn run(cli: Cli) -> Result<bool> {
                     ))
                     .await?;
                 let engine = creds["engine"].as_str().unwrap_or_default();
-                if engine == "sqlite" {
-                    bail!("`fyrtal db load` is not built for SQLite yet; use `fyrtal db url {project} {database}` with a libSQL client");
-                }
-                if !matches!(engine, "postgres" | "redis") {
+                if !matches!(engine, "postgres" | "redis" | "sqlite") {
                     bail!("unsupported database engine {engine:?}");
                 }
                 let password = creds["password"].as_str().ok_or_else(|| anyhow!("missing database password"))?;
                 let (bound, handle) = start_db_tunnel(api, project, database, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0).await?;
+
+                if engine == "sqlite" {
+                    let url = format!("http://{bound}");
+                    let res = sqlite::load(&url, password, file).await;
+                    handle.abort();
+                    let n = res?;
+                    eprintln!("Loaded {n} statement{}.", if n == 1 { "" } else { "s" });
+                    return Ok(true);
+                }
 
                 let from_stdin = file.as_os_str() == "-";
                 let is_custom = *custom

@@ -20,7 +20,9 @@ use wasmtime_wasi_http::{
     RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
 };
 
-use crate::data::{DataBindings, PostgresHost, QueryResult, RedisHost, RedisValue};
+use crate::data::{
+    DataBindings, PostgresHost, QueryResult, RedisHost, RedisValue, SqliteHost, SqliteQueryResult,
+};
 use crate::engine::WasmEngine;
 use crate::logs::FunctionLog;
 use crate::outbound::OutboundPolicy;
@@ -213,6 +215,33 @@ impl RedisHost for HostState {
             RedisValue::Int(n) => Ok(n.max(0) as u64),
             other => Err(format!("unexpected DEL reply: {other:?}")),
         }
+    }
+}
+
+impl SqliteHost for HostState {
+    async fn query(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<Option<String>>,
+    ) -> Result<SqliteQueryResult, String> {
+        self.data
+            .sqlite_query(&binding, &sql, &params)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    async fn execute(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<Option<String>>,
+    ) -> Result<u64, String> {
+        self.data
+            .sqlite_query(&binding, &sql, &params)
+            .await
+            .map(|r| r.rows_affected)
+            .map_err(|e| format!("{e:#}"))
     }
 }
 

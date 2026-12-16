@@ -1676,9 +1676,6 @@ impl Application {
                 if db.read_replicas > 0 {
                     p.push(format!("{at}.readReplicas is not built for SQLite yet; the database runs as one server"));
                 }
-                if db.backup.is_some() {
-                    p.push(format!("{at}.backup is not built for SQLite yet; the volume's snapshots still cover it"));
-                }
                 if !db.config.is_empty() {
                     p.push(format!("{at}.config is for PostgreSQL and Redis; a SQLite database takes none"));
                 }
@@ -2877,8 +2874,7 @@ impl Application {
         let (image, port) = match db.engine {
             Engine::Postgres => (format!("docker.io/library/postgres:{version}"), POSTGRES_PORT),
             Engine::Redis => (format!("docker.io/library/redis:{version}"), REDIS_PORT),
-            // Refused when the spec is checked: the tool cannot dump one yet.
-            Engine::Sqlite => return None,
+            Engine::Sqlite => (format!("ghcr.io/tursodatabase/libsql-server:{version}"), SQLITE_PORT),
         };
         let mut command = vec![pod::DBTOOL_PATH.to_string()];
         command.extend(args.iter().cloned());
@@ -2988,8 +2984,8 @@ impl Application {
                             .and_then(|p| self.spec.databases.get(p).map(|db| (p, db.engine)))
                     });
                 if let Some((primary_db, Engine::Sqlite)) = db_target {
-                    // Reached as any HTTP service is, with a token beside the address:
-                    // there is no `fyrtal:data` interface for it yet.
+                    // Expose both HTTP env vars (for guests using a libSQL client) and a
+                    // host-managed `fyrtal:data/sqlite` binding with its own internal token.
                     let prefix = env_prefix(dep);
                     env.entry(format!("{prefix}_URL")).or_insert_with(|| format!("http://localhost:{local_port}"));
                     let token_var = format!("{prefix}_AUTH_TOKEN");
@@ -2997,6 +2993,22 @@ impl Application {
                         derived.insert(token_var.clone(), Derived::SqliteToken { database: primary_db.to_string(), read_only: false });
                         secrets.push(token_var);
                     }
+                    let secret_name = format!("FYRTAL_DB_PASSWORD_{prefix}");
+                    derived.insert(
+                        secret_name.clone(),
+                        Derived::SqliteToken { database: primary_db.to_string(), read_only: false },
+                    );
+                    if !secrets.iter().any(|s| s == &secret_name) {
+                        secrets.push(secret_name.clone());
+                    }
+                    databases.push(crate::func::DatabaseBinding {
+                        name: dep.to_string(),
+                        engine: Engine::Sqlite.as_str().to_string(),
+                        identity: dep_identity.clone(),
+                        password_secret: secret_name,
+                        user: String::new(),
+                        database: String::new(),
+                    });
                 } else if let Some((primary_db, engine)) = db_target {
                     let prefix = env_prefix(dep);
                     let secret_name = format!("FYRTAL_DB_PASSWORD_{prefix}");

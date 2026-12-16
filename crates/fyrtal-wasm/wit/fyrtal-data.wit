@@ -59,7 +59,31 @@ interface redis {
   del: func(binding: string, keys: list<string>) -> result<u64, string>;
 }
 
+/// Direct SQLite (libSQL) access over Fyrtal's project mTLS mesh.
+interface sqlite {
+  record query-result {
+    columns: list<string>,
+    rows: list<list<option<string>>>,
+    rows-affected: u64,
+  }
+
+  /// Runs a parameterized SQL query (`?` or `?1`, `?2`, ...) against a declared SQLite binding.
+  query: func(
+    binding: string,
+    sql: string,
+    params: list<option<string>>,
+  ) -> result<query-result, string>;
+
+  /// Runs a parameterized DML/DDL statement and returns rows affected.
+  execute: func(
+    binding: string,
+    sql: string,
+    params: list<option<string>>,
+  ) -> result<u64, string>;
+}
+
 world data-host {
   import postgres;
   import redis;
+  import sqlite;
 }

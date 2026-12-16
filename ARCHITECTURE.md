@@ -439,7 +439,7 @@ The control plane itself can run on either.
 - **It is a server, not a file on a shared disk.** A SQLite file cannot be opened safely from several hosts, so one pod runs libSQL's server (`sqld`) with the file on its volume, and everything else reaches it over HTTP with a libSQL client. The pod and its volume are as PostgreSQL's: snapshots and putting one back work the same way.
 - **A service that uses it gets `<NAME>_URL` and `<NAME>_AUTH_TOKEN`,** and `SQLITE_URL` and `SQLITE_AUTH_TOKEN` when it is the only SQLite database the service uses. The address is `http://localhost:<port>` and is no secret; the token is. They are two variables because a libSQL client takes them apart.
 - **The server is given a key, not a password.** It checks tokens against the public half of an Ed25519 key pair; the tokens are signed with the private half, which never leaves the control plane. Both are worked out from the password the platform keeps for every database, so nothing more is stored. The console's read-only queries use a token the server lets only read.
-- **One server.** Read replicas, backups to a bucket, and the `fyrtal:data` interface for functions are not built for it; a spec that asks for the first two is refused with that reason. A function reaches it as it would any HTTP service.
+- **One server.** Read replicas and point-in-time recovery are not built for it; a spec that asks for them is refused with that reason. Encrypted backups to a bucket, restore, CLI `shell`/`dump`/`load`, and the `fyrtal:data/sqlite` interface for functions work as for PostgreSQL.
 
 Object storage is the exception to "one machine": it is a separate shared service and does not belong to a project's host. It is not part of the MVP.
 

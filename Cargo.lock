@@ -1057,6 +1057,7 @@ name = "fyrtal-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "fyrtal-spec",
  "reqwest",
@@ -1140,9 +1141,11 @@ name = "fyrtal-dbtool"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "reqwest",
  "ring",
  "rustls",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
 ]

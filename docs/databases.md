@@ -117,9 +117,10 @@ services:
 ```
 
 - A service that uses it gets `MAIN_URL` and `MAIN_AUTH_TOKEN`, and `SQLITE_URL` and `SQLITE_AUTH_TOKEN` when it is the only SQLite database the service uses. Give both to a libSQL client: `createClient({ url: process.env.SQLITE_URL, authToken: process.env.SQLITE_AUTH_TOKEN })`. A library that opens a file, such as `better-sqlite3`, cannot be used.
-- Snapshots, putting one back, and the console's query window work as for PostgreSQL. `fyrtal db url` prints an address with its token for a client on your own machine.
-- To bring data in, make a dump with `sqlite3 old.db .dump` (or `wrangler d1 export` from Cloudflare D1) and run its statements through a libSQL client.
-- Not built yet: read replicas, backups to a bucket, and `fyrtal db shell`, `dump` and `load`. A spec that asks for replicas or a backup is refused and says so.
+- Snapshots, putting one back, encrypted S3 backups and restores, and the console's query window work as for PostgreSQL. `fyrtal db shell`, `fyrtal db dump`, `fyrtal db load`, and `fyrtal db url` all work over an authenticated tunnel without needing local SQLite tools.
+- Functions (`spec.functions`) that declare a SQLite database in `uses:` get both `<NAME>_URL` / `<NAME>_AUTH_TOKEN` and the host-managed `fyrtal:data/sqlite` WIT interface over mTLS.
+- To bring data in from an existing SQLite file, make a dump with `sqlite3 old.db .dump` (or `wrangler d1 export` from Cloudflare D1) and load it with `fyrtal db load PROJECT main dump.sql`.
+- Not built yet: read replicas and point-in-time recovery. A spec that asks for them is refused and says so.
 - `version` is a version of libSQL's server, such as `v0.24.33`.
 
 ## What a database is not

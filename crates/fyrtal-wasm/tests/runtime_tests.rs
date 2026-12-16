@@ -728,6 +728,78 @@ async fn data_bindings_query_postgres_and_redis_over_mtls() {
 }
 
 #[tokio::test]
+async fn data_bindings_query_sqlite_over_mtls() {
+    let ca = fyrtal_pki::create_ca("project sqlite").unwrap();
+    let sq_id = "notes.production.p1.fyrtal.internal";
+    let fn_id = "api.production.p1.fyrtal.internal";
+    let sq_cert = fyrtal_pki::issue_leaf(&ca, sq_id, Duration::from_secs(3600)).unwrap();
+    let fn_cert = fyrtal_pki::issue_leaf(&ca, fn_id, Duration::from_secs(3600)).unwrap();
+
+    // Mock mTLS libSQL Hrana v2 server verifying Bearer auth and returning one row.
+    let sq_acc = build_mesh_acceptor(&MeshCertEntry {
+        identity: sq_id.into(),
+        ca_pem: ca.cert_pem.clone(),
+        cert_pem: sq_cert.cert_pem.clone(),
+        key_pem: sq_cert.key_pem.clone(),
+    })
+    .unwrap();
+    let sq_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sq_addr = sq_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = sq_listener.accept().await.unwrap();
+        let mut tls = sq_acc.accept(stream).await.unwrap();
+        let mut req_buf = vec![0u8; 4096];
+        let n = tls.read(&mut req_buf).await.unwrap();
+        let req_text = std::str::from_utf8(&req_buf[..n]).unwrap();
+        assert!(req_text.starts_with("POST /v2/pipeline HTTP/1.1\r\n"));
+        assert!(req_text.contains("Authorization: Bearer sq-jwt-token\r\n"));
+        assert!(req_text.contains("SELECT ? AS msg"));
+        let body = r#"{"baton":null,"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"msg"},{"name":"empty"}],"rows":[[{"type":"text","value":"hello-sqlite"},{"type":"null"}]],"affected_row_count":1}}}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tls.write_all(resp.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        tls.shutdown().await.unwrap();
+    });
+
+    let mesh_client = build_mesh_client_config(&ca.cert_pem, &fn_cert.cert_pem, &fn_cert.key_pem).unwrap();
+    let mut endpoints = HashMap::new();
+    endpoints.insert("notes".into(), vec![sq_addr.to_string()]);
+    let mut secrets = BTreeMap::new();
+    secrets.insert("FYRTAL_DB_PASSWORD_NOTES".into(), "sq-jwt-token".into());
+
+    let data = DataBindings::new(
+        &[DatabaseBinding {
+            name: "notes".into(),
+            engine: "sqlite".into(),
+            identity: sq_id.into(),
+            password_secret: "FYRTAL_DB_PASSWORD_NOTES".into(),
+            user: String::new(),
+            database: String::new(),
+        }],
+        &endpoints,
+        &secrets,
+        Some(mesh_client),
+        5000,
+    );
+
+    let res = data
+        .sqlite_query("notes", "SELECT ? AS msg", &[Some("hello-sqlite".into())])
+        .await
+        .unwrap();
+    assert_eq!(res.columns, vec!["msg", "empty"]);
+    assert_eq!(res.rows, vec![vec![Some("hello-sqlite".to_string()), None]]);
+    assert_eq!(res.rows_affected, 1);
+
+    // Wrong engine and undeclared binding are rejected.
+    assert!(data.pg_query("notes", "SELECT 1", &[]).await.is_err());
+    assert!(data.sqlite_query("unknown", "SELECT 1", &[]).await.is_err());
+}
+
+#[tokio::test]
 async fn control_socket_reports_missing_function_cleanly() {
     let tmp = TempDir::new().unwrap();
     let sock_path = tmp.path().join("control.sock");

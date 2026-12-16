@@ -30,6 +30,7 @@
 
 mod crypt;
 mod s3;
+mod sqlite;
 mod time;
 
 use std::path::Path;
@@ -189,9 +190,34 @@ fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
+fn sqlite_target() -> Result<(String, String)> {
+    let url = var("SQLITE_URL").ok_or_else(|| anyhow!("SQLITE_URL is not set"))?;
+    let token = var("SQLITE_AUTH_TOKEN").ok_or_else(|| anyhow!("SQLITE_AUTH_TOKEN is not set"))?;
+    Ok((url, token))
+}
+
 /// A dump of the database, as it is now, under `dumps/`.
 async fn dump(config: &Config, suffix: &str) -> Result<String> {
     let stamp = time::compact(time::now());
+    if config.engine == "sqlite" {
+        let (url, token) = sqlite_target()?;
+        let sql = sqlite::dump_sql(&url, &token).await?;
+        let key = config.at(&format!("dumps/{stamp}{suffix}.sql.enc"));
+        let mut upload = Upload::new(&config.s3, &key);
+        let mut cursor = std::io::Cursor::new(sql.into_bytes());
+        let bytes = match encrypt_into(&mut cursor, &mut upload, config.key()?).await {
+            Ok(b) => {
+                upload.finish().await?;
+                b
+            }
+            Err(e) => {
+                upload.abort().await;
+                return Err(e);
+            }
+        };
+        println!("dump: s3://{}/{key} ({})", config.s3.bucket(), megabytes(bytes));
+        return Ok(key);
+    }
     if config.engine == "redis" {
         let url = var("REDIS_URL").ok_or_else(|| anyhow!("REDIS_URL is not set"))?;
         let file = "/tmp/fyrtal-backup.rdb";
@@ -465,8 +491,40 @@ enum Point {
 }
 
 async fn restore(config: &Config, point: Point) -> Result<()> {
+    if config.engine == "sqlite" {
+        let key = match &point {
+            Point::Dump(name) => {
+                if name.contains('/') { name.clone() } else { config.at(&format!("dumps/{name}")) }
+            }
+            Point::Latest => {
+                let dumps = config.s3.list(&config.at("dumps/")).await?;
+                dumps
+                    .iter()
+                    .filter(|o| o.key.ends_with(".sql.enc") && !o.key.contains("-before-restore"))
+                    .max_by_key(|o| o.key.clone())
+                    .map(|o| o.key.clone())
+                    .ok_or_else(|| anyhow!("there is no dump in the bucket yet"))?
+            }
+            Point::Time(_) => bail!("point-in-time recovery is for PostgreSQL; a SQLite database is restored from a dump"),
+        };
+        if !key.starts_with(&config.prefix) {
+            bail!("{key} is not one of this database's backups");
+        }
+        let file = "/tmp/fyrtal-restore.sql";
+        println!("restoring from {key}");
+        let bytes = download_to(config, &key, file).await?;
+        println!("downloaded and decrypted {}", megabytes(bytes));
+        let before = dump(config, "-before-restore").await.context("keeping the database as it is before replacing it")?;
+        println!("the database as it was is kept as {before}");
+        let sql = tokio::fs::read_to_string(file).await.context("reading decrypted SQLite dump")?;
+        let (url, token) = sqlite_target()?;
+        let n = sqlite::restore_sql(&url, &token, &sql).await?;
+        let _ = tokio::fs::remove_file(file).await;
+        println!("the restore is complete ({n} statements)");
+        return Ok(());
+    }
     if config.engine != "postgres" {
-        bail!("restoring from the bucket is for PostgreSQL; a Redis database is restored from its volume's snapshots");
+        bail!("restoring from the bucket is for PostgreSQL and SQLite; a Redis database is restored from its volume's snapshots");
     }
     let file = "/tmp/fyrtal-restore.dump";
     match &point {
