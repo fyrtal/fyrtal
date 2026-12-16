@@ -776,3 +776,21 @@ dialog.palette { width: min(560px, 92vw); padding: 0; overflow: hidden; }
 .palette-item:hover, .palette-item.selected { background: var(--accent); color: var(--accent-foreground); }
 .palette-item .palette-meta { font-size: 12px; color: var(--muted-foreground); }
 .palette-foot { display: flex; justify-content: space-between; padding: 8px 14px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted-foreground); }
+
+/* ---------- utilities, toasts, map zoom & reduced motion ---------- */
+
+.row-wrap { gap: 8px; flex-wrap: wrap; align-items: center; }
+.tag-gap { margin-right: 4px; }
+.logs-short { max-height: 320px; }
+.invoke-body { margin: 6px 0 0; white-space: pre-wrap; max-height: 140px; overflow: auto; }
+.select-auto { width: auto; }
+.map-zoom { display: inline-flex; gap: 2px; margin-left: 6px; padding-left: 6px; border-left: 1px solid var(--border); }
+
+.toasts { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; max-width: min(380px, 92vw); pointer-events: none; }
+.toast { pointer-events: auto; padding: 10px 14px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--card); color: var(--card-foreground); font-size: 13px; line-height: 1.4; }
+.toast.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
+.toast.bad { border-color: var(--bad-line); background: var(--bad-soft); color: var(--bad); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

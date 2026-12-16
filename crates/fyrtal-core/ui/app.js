@@ -246,6 +246,35 @@ function failure(error) {
     error.problems && error.problems.length ? h('ul', null, error.problems.map((p) => h('li', null, p))) : null);
 }
 
+// Non-blocking toast notifications for action results and errors.
+function toast(message, kind = '') {
+  let host = document.getElementById('toasts');
+  if (!host) {
+    host = h('div', { id: 'toasts', class: 'toasts', 'aria-live': 'polite', 'aria-atomic': 'false' });
+    document.body.append(host);
+  }
+  const el = h('div', { class: `toast ${kind}`.trim(), role: kind === 'bad' ? 'alert' : 'status' }, String(message));
+  host.append(el);
+  setTimeout(() => el.remove(), kind === 'bad' ? 6000 : 3500);
+}
+
+// Visibility-aware polling: pauses in background tabs, prevents overlapping calls, and refreshes on return.
+function poll(fn, ms) {
+  let busy = false;
+  const tick = async () => {
+    if (document.hidden || busy) return;
+    busy = true;
+    try { await fn(); } finally { busy = false; }
+  };
+  const timer = setInterval(tick, ms);
+  const onVis = () => { if (!document.hidden) tick(); };
+  document.addEventListener('visibilitychange', onVis);
+  return () => {
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVis);
+  };
+}
+
 function badge(text, kind) {
   return h('span', { class: `badge ${kind || ''}` }, text);
 }
@@ -1034,7 +1063,7 @@ async function settingsView(body, tab) {
           h('td', null, i.role), h('td', null, i.created_by), h('td', { class: 'num' }, when(i.expires)),
           h('td', { class: 'right' }, act('Withdraw', () => api('DELETE', `/v1/invites/${i.id}`), true)))), '')) : null,
       tab !== 'tokens' ? null : section('Tokens for programs & AI agents',
-        h('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap' },
+        h('div', { class: 'row row-wrap' },
           h('button', { class: 'primary', onclick: () => formDialog({
             title: 'New API token',
             intro: 'For a program that acts on this organization: a CI pipeline, a script, or an agent. Give it no more than it needs.',
@@ -1086,7 +1115,7 @@ async function settingsView(body, tab) {
           h('td', null, h('b', null, t.name), t.this ? h('span', { class: 'muted' }, ' · in use here') : null),
           h('td', null, t.agent ? h('span', { class: 'badge' }, 'agent') : h('span', { class: 'muted' }, 'token')),
           h('td', null, t.role),
-          h('td', null, t.projects && t.projects.length ? t.projects.map((p) => h('code', { style: 'margin-right:4px' }, p)) : (t.project ? h('code', null, t.project) : h('span', { class: 'muted' }, 'every project'))),
+          h('td', null, t.projects && t.projects.length ? t.projects.map((p) => h('code', { class: 'tag-gap' }, p)) : (t.project ? h('code', null, t.project) : h('span', { class: 'muted' }, 'every project'))),
           h('td', null, t.created_by || h('span', { class: 'muted' }, 'the installation')),
           h('td', { class: 'num' }, when(t.created)),
           h('td', { class: 'right' }, act('Revoke', () => api('DELETE', `/v1/tokens/${t.id}`), true)))),
@@ -1420,8 +1449,7 @@ async function supportView() {
         : h('div', { class: 'card empty' }, data.support ? 'No tickets.' : 'No tickets yet.'));
   };
   await load();
-  const timer = setInterval(load, 15000);
-  stopView = () => clearInterval(timer);
+  stopView = poll(load, 15000);
 }
 
 async function ticketView(id) {
@@ -1803,8 +1831,7 @@ async function projectsView() {
         : h('div', { class: 'card empty' }, 'No projects yet. A project starts with its first spec.'));
   };
   await load();
-  const timer = setInterval(load, 5000);
-  stopView = () => clearInterval(timer);
+  stopView = poll(load, 5000);
 }
 
 // ---------- the terminal's drawing code, fetched when first needed ----------
@@ -2098,8 +2125,13 @@ function specEditor({ name, text, baseText, onPlan, onApplied, onEdit }) {
     updateGutter();
     if (onEdit) onEdit(area.value);
   });
-  // Tab indents instead of leaving the editor.
+  // Tab indents instead of leaving the editor; Cmd/Ctrl+S or Cmd/Ctrl+Enter plans.
   area.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && (event.key.toLowerCase() === 's' || event.key === 'Enter')) {
+      event.preventDefault();
+      if (!planButton.disabled) plan();
+      return;
+    }
     if (event.key !== 'Tab' || event.shiftKey) return;
     event.preventDefault();
     area.setRangeText('  ', area.selectionStart, area.selectionEnd, 'end');
@@ -2510,7 +2542,7 @@ function autoLayout(graph, saved) {
 async function projectView(name, tab) {
   const view = {
     name, tab, data: null, saved: {}, positions: {}, preview: null,
-    selected: null, edge: null, side: 'spec', pan: { x: 0, y: 0 }, logsPod: null, dirty: false,
+    selected: null, edge: null, side: 'spec', pan: { x: 0, y: 0 }, zoom: 1, logsPod: null, dirty: false,
     draftProblem: null, runs: null, toolsFor: null, metrics: null, podKey: '', wide: false,
     logLines: 200, logFilter: '', logStream: 'all', logPaused: false, logPrevious: false, lastLogs: [],
   };
@@ -2663,10 +2695,14 @@ async function projectView(name, tab) {
     }
   };
 
+  const applyTransform = () => {
+    canvas.setAttribute('transform', `translate(${view.pan.x},${view.pan.y}) scale(${view.zoom})`);
+  };
+
   const drawMap = () => {
     const g = graph();
     view.positions = autoLayout(g, view.saved);
-    canvas.setAttribute('transform', `translate(${view.pan.x},${view.pan.y})`);
+    applyTransform();
     const running = new Set(((view.data.graph || {}).nodes || []).map((n) => n.name));
     nodesLayer.replaceChildren();
     for (const node of g.nodes) {
@@ -2740,7 +2776,7 @@ async function projectView(name, tab) {
       for (const ap of view.data.approvals) {
         const reasons = Array.isArray(ap.reasons) ? ap.reasons.join('; ') : '';
         lines.push(h('div', { class: 'notice warn' },
-          h('div', { class: 'row', style: 'gap:8px;align-items:center' },
+          h('div', { class: 'row row-wrap' },
             h('span', { class: 'grow' },
               h('b', null, 'Agent change waiting for approval: '),
               reasons,
@@ -2939,13 +2975,54 @@ async function projectView(name, tab) {
     });
   };
 
-  replace(tools, canWrite() ? [
-    h('button', { class: 'small', onclick: () => addDialog('service') }, '+ Service'),
-    h('button', { class: 'small', onclick: () => addDialog('database') }, '+ Database'),
-    h('button', { class: 'small', onclick: addBucketDialog }, '+ Bucket'),
-    h('button', { class: 'small', onclick: () => addDialog('job') }, '+ Job'),
-    h('button', { class: 'small', onclick: () => addRouteDialog() }, '+ Route'),
-  ] : null);
+  const setZoom = (next, anchorX, anchorY) => {
+    const clamped = Math.min(2, Math.max(0.4, Math.round(next * 100) / 100));
+    if (anchorX !== undefined && anchorY !== undefined) {
+      const worldX = (anchorX - view.pan.x) / view.zoom;
+      const worldY = (anchorY - view.pan.y) / view.zoom;
+      view.zoom = clamped;
+      view.pan = { x: Math.round(anchorX - worldX * view.zoom), y: Math.round(anchorY - worldY * view.zoom) };
+    } else {
+      view.zoom = clamped;
+    }
+    applyTransform();
+  };
+
+  const fitMap = () => {
+    const pts = Object.values(view.positions);
+    if (!pts.length) { view.pan = { x: 0, y: 0 }; view.zoom = 1; applyTransform(); return; }
+    const box = svg.getBoundingClientRect();
+    const minX = Math.min(...pts.map((p) => p.x));
+    const minY = Math.min(...pts.map((p) => p.y));
+    const maxX = Math.max(...pts.map((p) => p.x + NODE.w));
+    const maxY = Math.max(...pts.map((p) => p.y + NODE.h));
+    const pad = 48;
+    const w = Math.max(1, maxX - minX);
+    const hgt = Math.max(1, maxY - minY);
+    const z = Math.min(1.2, Math.max(0.4, Math.min((box.width - pad * 2) / w, (box.height - pad * 2) / hgt)));
+    view.zoom = Math.round(z * 100) / 100;
+    view.pan = {
+      x: Math.round((box.width - w * view.zoom) / 2 - minX * view.zoom),
+      y: Math.round((box.height - hgt * view.zoom) / 2 - minY * view.zoom),
+    };
+    applyTransform();
+  };
+
+  const zoomControls = h('span', { class: 'map-zoom' },
+    h('button', { class: 'small quiet', title: 'Zoom out', 'aria-label': 'Zoom out', onclick: () => setZoom(view.zoom - 0.15) }, '−'),
+    h('button', { class: 'small quiet', title: 'Fit map to view', onclick: fitMap }, 'Fit'),
+    h('button', { class: 'small quiet', title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => setZoom(view.zoom + 0.15) }, '+'));
+
+  replace(tools, [
+    ...(canWrite() ? [
+      h('button', { class: 'small', onclick: () => addDialog('service') }, '+ Service'),
+      h('button', { class: 'small', onclick: () => addDialog('database') }, '+ Database'),
+      h('button', { class: 'small', onclick: addBucketDialog }, '+ Bucket'),
+      h('button', { class: 'small', onclick: () => addDialog('job') }, '+ Job'),
+      h('button', { class: 'small', onclick: () => addRouteDialog() }, '+ Route'),
+    ] : []),
+    zoomControls,
+  ]);
 
   // Dragging from a node's handle to another node makes the first use the second.
   function connectFrom(handle, from) {
@@ -2957,7 +3034,7 @@ async function projectView(name, tab) {
       const x1 = start.x + NODE.w, y1 = start.y + NODE.h / 2;
       const local = (event) => {
         const box = svg.getBoundingClientRect();
-        return { x: event.clientX - box.left - view.pan.x, y: event.clientY - box.top - view.pan.y };
+        return { x: (event.clientX - box.left - view.pan.x) / view.zoom, y: (event.clientY - box.top - view.pan.y) / view.zoom };
       };
       const target = (event) => {
         const at = local(event);
@@ -3020,7 +3097,7 @@ async function projectView(name, tab) {
       const move = (event) => {
         const dx = event.clientX - down.clientX, dy = event.clientY - down.clientY;
         if (Math.abs(dx) + Math.abs(dy) > 4) moved = true;
-        view.positions[nodeName] = { x: Math.round(start.x + dx), y: Math.round(start.y + dy) };
+        view.positions[nodeName] = { x: Math.round(start.x + dx / view.zoom), y: Math.round(start.y + dy / view.zoom) };
         el.setAttribute('transform', `translate(${view.positions[nodeName].x},${view.positions[nodeName].y})`);
         drawEdges();
       };
@@ -3037,18 +3114,24 @@ async function projectView(name, tab) {
     });
   }
 
-  // Dragging the background moves the whole map.
+  // Dragging the background moves the whole map; wheel zooms around the pointer.
   svg.addEventListener('pointerdown', (down) => {
     svg.setPointerCapture(down.pointerId);
     const start = { ...view.pan };
     const move = (event) => {
       view.pan = { x: start.x + event.clientX - down.clientX, y: start.y + event.clientY - down.clientY };
-      canvas.setAttribute('transform', `translate(${view.pan.x},${view.pan.y})`);
+      applyTransform();
     };
     const up = () => { svg.removeEventListener('pointermove', move); svg.removeEventListener('pointerup', up); };
     svg.addEventListener('pointermove', move);
     svg.addEventListener('pointerup', up);
   });
+  svg.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const box = svg.getBoundingClientRect();
+    const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+    setZoom(view.zoom * factor, event.clientX - box.left, event.clientY - box.top);
+  }, { passive: false });
 
   const editor = specEditor({
     name: () => name,
@@ -3488,7 +3571,7 @@ async function projectView(name, tab) {
         } else {
           replace(resultBox,
             h('div', { class: 'row' }, badge(`${res.duration_ms} ms`, 'ok'), res.truncated ? badge('truncated', 'warn') : null),
-            h('pre', { class: 'logs', style: 'max-height:320px;' }, res.output || '(empty)'));
+            h('pre', { class: 'logs logs-short' }, res.output || '(empty)'));
         }
       } catch (error) {
         replace(resultBox, failure(error));
@@ -3830,7 +3913,15 @@ async function projectView(name, tab) {
     const pointInTime = Boolean(node.backup && node.backup.pointInTime);
     const backUp = async (event) => {
       event.target.disabled = true;
-      try { const started = await api('POST', `${base}/databases/${name}/backup`); view.logsPod = started.pod; } catch (error) { alert(error.message); }
+      try {
+        const started = await api('POST', `${base}/databases/${name}/backup`);
+        view.logsPod = started.pod;
+        toast(`Backup of ${node.name} started.`, 'ok');
+      } catch (error) {
+        toast(error.message, 'bad');
+      } finally {
+        event.target.disabled = false;
+      }
       await loadRuns();
     };
     const restore = () => formDialog({
@@ -3852,7 +3943,7 @@ async function projectView(name, tab) {
       try {
         const made = await api('GET', `${base}/databases/${name}/backup-key`);
         showOnce('Backup key', `Backups of ${node.name} are encrypted with this key. Without it they cannot be read: keep it somewhere other than the bucket and Fyrtal. Looking at it is recorded in the audit log.`, made.key);
-      } catch (error) { alert(error.message); }
+      } catch (error) { toast(error.message, 'bad'); }
     };
     return [
       h('div', { class: 'row' }, h('h3', { class: 'grow' }, 'Backups'),
@@ -4228,7 +4319,7 @@ async function projectView(name, tab) {
                 : `HTTP ${res.status} in ${res.duration_ms ?? 0} ms`;
               replace(invokeBox, h('div', { class: cls },
                 h('div', null, h('b', null, summary)),
-                res.body ? h('pre', { class: 'mono', style: 'margin:6px 0 0;white-space:pre-wrap;max-height:140px;overflow:auto' }, res.body) : null));
+                res.body ? h('pre', { class: 'mono invoke-body' }, res.body) : null));
               await refresh();
               drawMap();
             } catch (error) {
@@ -4576,7 +4667,14 @@ async function projectView(name, tab) {
   drawMap();
   drawSide();
 
-  const timer = setInterval(async () => {
+  const onBeforeUnload = (event) => {
+    if (!view.dirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+
+  const stopPoll = poll(async () => {
     try { await refresh(); } catch { return; }
     drawMap();
     if (view.side === 'node') {
@@ -4597,7 +4695,12 @@ async function projectView(name, tab) {
       editor.setText(view.data.spec);
     }
   }, 3000);
-  stopView = () => { clearInterval(timer); disposeTerminal(); workspaceObserver.disconnect(); };
+  stopView = () => {
+    stopPoll();
+    window.removeEventListener('beforeunload', onBeforeUnload);
+    disposeTerminal();
+    workspaceObserver.disconnect();
+  };
 }
 
 // ---------- cost ----------
@@ -4753,11 +4856,10 @@ async function volumesTab(view, body, refresh) {
         : h('div', { class: 'card empty' }, 'This project has no volumes. A database or stateful service in the spec gets one.')));
   };
   draw();
-  const timer = setInterval(async () => {
+  stopView = poll(async () => {
     try { await refresh(); } catch { return; }
     draw();
   }, 3000);
-  stopView = () => clearInterval(timer);
 }
 
 // `body` and `path` are given for an organization's own volumes; without them
@@ -4797,8 +4899,7 @@ async function volumesView(body, path) {
         : h('div', { class: 'card empty' }, all ? 'No volumes exist yet.' : 'No volumes yet. A database in a project\'s spec gets one.'));
   };
   await load();
-  const timer = setInterval(load, 5000);
-  stopView = () => clearInterval(timer);
+  stopView = poll(load, 5000);
 }
 
 function deployState(d) {
@@ -4958,8 +5059,7 @@ async function deploysTab(view, base, body, refreshProject) {
     topProblem,
     list, h('div', { class: 'card pad' }, detail), specBox));
   await load();
-  const timer = setInterval(load, 2000);
-  stopView = () => clearInterval(timer);
+  stopView = poll(load, 2000);
 }
 
 async function gitopsTab(view, base, body, refreshProject) {
@@ -5227,7 +5327,7 @@ fyrtal proxy ${view.name} ${firstSvc ? firstSvc.name : 'main'} --local 8080`;
           onclick: () => { target = key; drawSnippet(); },
         }, label)),
         target === 'github' ? h('select', {
-          style: 'width:auto', 'aria-label': 'Container registry',
+          class: 'select-auto', 'aria-label': 'Container registry',
           onchange: (e) => { registry = e.target.value; drawSnippet(); },
         }, ['ghcr.io', 'docker.io', 'quay.io'].map((r) => h('option', { value: r, selected: registry === r }, r))) : null,
         h('span', { class: 'grow' }),
@@ -5462,8 +5562,7 @@ async function zonesView() {
         : h('div', { class: 'card empty' }, 'No host has registered yet.'));
   };
   await load();
-  const timer = setInterval(load, 5000);
-  stopView = () => clearInterval(timer);
+  stopView = poll(load, 5000);
 }
 
 async function hostsView() {
@@ -5631,8 +5730,7 @@ async function hostsView() {
         : h('div', { class: 'card empty' }, 'No host has registered yet.'));
   };
   await load();
-  const timer = setInterval(load, 3000);
-  stopView = () => clearInterval(timer);
+  stopView = poll(load, 3000);
 }
 
 async function auditView(body) {

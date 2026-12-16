@@ -4,10 +4,11 @@
 //! the same API everything else uses; it has no access of its own.
 
 use axum::extract::State;
-use axum::http::header;
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use sha2::{Digest, Sha256};
 
 use crate::api::AppState;
 
@@ -42,15 +43,43 @@ const FAVICON: &str = include_str!("../ui/favicon.svg");
 const PREVIEW: &[u8] = include_bytes!("../ui/og.png");
 const TOUCH_ICON: &[u8] = include_bytes!("../ui/touch-icon.png");
 
-fn image(body: &'static [u8]) -> impl IntoResponse {
+fn etag_for(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    format!(
+        "\"{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\"",
+        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]
+    )
+}
+
+fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|t| t.trim().trim_start_matches("W/") == etag))
+}
+
+fn image(headers: HeaderMap, body: &'static [u8]) -> Response {
+    let etag = etag_for(body);
+    if matches_etag(&headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+            ],
+        )
+            .into_response();
+    }
     (
         [
-            (header::CONTENT_TYPE, "image/png"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::CONTENT_TYPE, "image/png".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+            (header::ETAG, etag),
         ],
         body,
     )
+        .into_response()
 }
 
 /// The page, with the address of its preview picture filled in. Sites that
@@ -73,34 +102,47 @@ async fn index(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-fn file(content_type: &'static str, body: &'static str) -> impl IntoResponse {
+fn file(headers: HeaderMap, content_type: &'static str, body: &'static str) -> Response {
+    let etag = etag_for(body.as_bytes());
+    if matches_etag(&headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+        )
+            .into_response();
+    }
     (
         [
-            (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_SECURITY_POLICY, POLICY),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
-            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_SECURITY_POLICY, POLICY.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
+            (header::CACHE_CONTROL, "no-cache".to_string()),
+            (header::ETAG, etag),
         ],
         body,
     )
+        .into_response()
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(index))
-        .route("/favicon.svg", get(|| async { file("image/svg+xml", FAVICON) }))
+        .route("/favicon.svg", get(|h| async move { file(h, "image/svg+xml", FAVICON) }))
         // Browsers ask for this name whatever the page says.
-        .route("/favicon.ico", get(|| async { file("image/svg+xml", FAVICON) }))
-        .route("/og.png", get(|| async { image(PREVIEW) }))
-        .route("/touch-icon.png", get(|| async { image(TOUCH_ICON) }))
-        .route("/app.js", get(|| async { file("text/javascript; charset=utf-8", APP) }))
-        .route("/style.css", get(|| async { file("text/css; charset=utf-8", STYLE) }))
-        .route("/theme.js", get(|| async { file("text/javascript; charset=utf-8", THEME) }))
-        .route("/specedit.js", get(|| async { file("text/javascript; charset=utf-8", SPEC_EDIT) }))
-        .route("/vendor/xterm.js", get(|| async { file("text/javascript; charset=utf-8", TERMINAL) }))
-        .route("/vendor/addon-fit.js", get(|| async { file("text/javascript; charset=utf-8", TERMINAL_FIT) }))
-        .route("/vendor/xterm.css", get(|| async { file("text/css; charset=utf-8", TERMINAL_STYLE) }))
+        .route("/favicon.ico", get(|h| async move { file(h, "image/svg+xml", FAVICON) }))
+        .route("/og.png", get(|h| async move { image(h, PREVIEW) }))
+        .route("/touch-icon.png", get(|h| async move { image(h, TOUCH_ICON) }))
+        .route("/app.js", get(|h| async move { file(h, "text/javascript; charset=utf-8", APP) }))
+        .route("/style.css", get(|h| async move { file(h, "text/css; charset=utf-8", STYLE) }))
+        .route("/theme.js", get(|h| async move { file(h, "text/javascript; charset=utf-8", THEME) }))
+        .route("/specedit.js", get(|h| async move { file(h, "text/javascript; charset=utf-8", SPEC_EDIT) }))
+        .route("/vendor/xterm.js", get(|h| async move { file(h, "text/javascript; charset=utf-8", TERMINAL) }))
+        .route("/vendor/addon-fit.js", get(|h| async move { file(h, "text/javascript; charset=utf-8", TERMINAL_FIT) }))
+        .route("/vendor/xterm.css", get(|h| async move { file(h, "text/css; charset=utf-8", TERMINAL_STYLE) }))
 }
 
 #[cfg(test)]
@@ -121,5 +163,22 @@ mod tests {
         assert!(!TERMINAL.contains(r#"setAttribute("style""#));
         assert!(!TERMINAL.contains(r#"this._document.createElement("style"),this"#));
         assert!(TERMINAL.contains("nonce"));
+    }
+
+    #[test]
+    fn the_app_writes_no_inline_style_attributes() {
+        assert!(
+            !APP.contains("style: '") && !APP.contains("style: \""),
+            "inline style attributes are blocked by style-src 'self'; use CSS classes instead"
+        );
+    }
+
+    #[test]
+    fn static_assets_return_304_when_etag_matches() {
+        let etag = etag_for(APP.as_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp = file(headers, "text/javascript; charset=utf-8", APP);
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     }
 }

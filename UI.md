@@ -114,7 +114,7 @@ Status, 2026-11-26. The console is built into the control plane and served from 
 
 The console has an icon, a description and a picture for link previews. The preview's picture needs the console's hostname to be given a full address.
 
-Not built: an interactive terminal in a pod, graphs longer than an hour, sign-in with email or SSO, members and tokens, billing beyond the cost of the spec, export and deletion of a project, restore of a database, removal of a detached volume.
+Not built: graphs longer than an hour and billing credit/refund adjustments through the console.
 
 Editing on the map is text surgery, not regeneration (`ui/specedit.js`, with its own tests). It refuses rather than guesses when the part it would touch uses YAML it does not handle: a resource written on one line, anchors and aliases, tabs, several documents in one file. The message says to edit the text instead.
 
