@@ -1003,7 +1003,7 @@ pub(crate) async fn list_deploys(
 ) -> ApiResult<Json<Value>> {
     let (_, org) = user(&state, &headers, READ).await?;
     let project = project_id(&state, org, &name).await?;
-    let deploys: Vec<Value> = sqlx::query(&format!("{DEPLOYS} LIMIT 50"))
+    let deploys: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{DEPLOYS} LIMIT 50")))
         .bind(project)
         .fetch_all(&state.pool)
         .await?
@@ -1524,7 +1524,7 @@ pub(crate) async fn get_project(
         .collect();
 
     let flows = flows(&pods);
-    let volumes: Vec<Value> = sqlx::query(&format!("{VOLUMES} WHERE v.project_id = $1 ORDER BY v.name"))
+    let volumes: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{VOLUMES} WHERE v.project_id = $1 ORDER BY v.name")))
         .bind(p.get::<Uuid, _>("id"))
         .fetch_all(&state.pool)
         .await?
@@ -1533,7 +1533,7 @@ pub(crate) async fn get_project(
         .collect();
 
     let id: Uuid = p.get("id");
-    let last_deploy: Option<Value> = sqlx::query(&format!("{DEPLOYS} LIMIT 1"))
+    let last_deploy: Option<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{DEPLOYS} LIMIT 1")))
         .bind(id)
         .fetch_optional(&state.pool)
         .await?
@@ -1879,7 +1879,7 @@ async fn restore_volume(
 /// The volumes of the caller's organization, across its projects (including detached volumes whose project was deleted).
 async fn organization_volumes(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (_, org) = user(&state, &headers, READ).await?;
-    let volumes: Vec<Value> = sqlx::query(&format!("{VOLUMES} WHERE COALESCE(v.org_id, p.org_id) = $1 ORDER BY p.name NULLS LAST, v.name"))
+    let volumes: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{VOLUMES} WHERE COALESCE(v.org_id, p.org_id) = $1 ORDER BY p.name NULLS LAST, v.name")))
         .bind(org)
         .fetch_all(&state.pool)
         .await?
@@ -1958,7 +1958,7 @@ async fn delete_volume(
 /// Every volume on every host, including those whose project is gone. For operators.
 async fn list_volumes(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     operator(&state, &headers).await?;
-    let volumes: Vec<Value> = sqlx::query(&format!("{VOLUMES} ORDER BY h.name, v.name"))
+    let volumes: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{VOLUMES} ORDER BY h.name, v.name")))
         .fetch_all(&state.pool)
         .await?
         .iter()

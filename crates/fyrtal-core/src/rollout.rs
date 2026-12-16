@@ -718,7 +718,7 @@ async fn reap_draining(tx: &mut Tx<'_>, of: Uuid) -> anyhow::Result<()> {
             ))
          )",
     ).replace("{edge_behind}", db::EDGE_BEHIND);
-    let ids: Vec<String> = sqlx::query(&due)
+    let ids: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(due))
         .bind(DRAIN_SECS)
         .bind(DRAIN_AT_MOST_SECS)
         .bind(db::HOST_SEEN_WITHIN_SECS as f64)

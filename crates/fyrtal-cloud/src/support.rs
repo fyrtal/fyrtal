@@ -162,10 +162,10 @@ async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Query
     let wanted = q.state.filter(|s| matches!(s.as_str(), "open" | "answered" | "closed"));
     // Whoever's turn it is comes first, then the latest.
     let first = if is_support(&actor) { "open" } else { "answered" };
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{TICKET} WHERE ($1 OR t.org_id = $2) AND ($3::text IS NULL OR t.state = $3)
          ORDER BY (t.state = $4) DESC, (t.state = 'closed'), t.updated_at DESC LIMIT 300"
-    ))
+    )))
     .bind(is_support(&actor))
     .bind(org)
     .bind(wanted)
@@ -225,7 +225,7 @@ async fn create(State(state): State<AppState>, headers: HeaderMap, Json(new): Js
 
 /// The ticket, if the caller may see it: one of the caller's organization, or any for support.
 async fn find(state: &AppState, actor: &Actor, org: Uuid, id: i64) -> ApiResult<sqlx::postgres::PgRow> {
-    sqlx::query(&format!("{TICKET} WHERE t.id = $1 AND ($2 OR t.org_id = $3)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("{TICKET} WHERE t.id = $1 AND ($2 OR t.org_id = $3)")))
         .bind(id)
         .bind(is_support(actor))
         .bind(org)

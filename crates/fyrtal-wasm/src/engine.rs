@@ -42,10 +42,9 @@ impl WasmEngine {
     pub fn new(cache_dir: PathBuf) -> Result<Self> {
         let mut cfg = Config::new();
         cfg.wasm_component_model(true);
-        cfg.async_support(true);
         cfg.epoch_interruption(true);
         cfg.consume_fuel(false);
-        let engine = Engine::new(&cfg).context("creating Wasmtime engine")?;
+        let engine = Engine::new(&cfg).map_err(|e| anyhow::anyhow!("creating Wasmtime engine: {e:#}"))?;
         let aot_dir = cache_dir.join("aot");
         fs::create_dir_all(&aot_dir).with_context(|| format!("creating {}", aot_dir.display()))?;
         Ok(Self {
@@ -110,14 +109,14 @@ impl WasmEngine {
                 .with_context(|| format!("reading wasm {}", wasm_path.display()))?;
             let precompiled = engine
                 .precompile_component(&wasm_bytes)
-                .with_context(|| format!("compiling Wasm component {}", wasm_path.display()))?;
+                .map_err(|e| anyhow::anyhow!("compiling Wasm component {}: {e:#}", wasm_path.display()))?;
             let tmp = aot_path.with_extension("cwasm.tmp");
             fs::write(&tmp, &precompiled).with_context(|| format!("writing {}", tmp.display()))?;
             fs::rename(&tmp, &aot_path).with_context(|| format!("renaming {}", aot_path.display()))?;
 
             // SAFETY: just precompiled by `engine` above.
             unsafe { Component::deserialize(&engine, &precompiled) }
-                .context("deserializing freshly precompiled component")
+                .map_err(|e| anyhow::anyhow!("deserializing freshly precompiled component: {e:#}"))
         })
         .await??;
 
@@ -128,7 +127,8 @@ impl WasmEngine {
 
     /// Compiles raw `.wasm` / `.wat` component bytes in-memory (for tests).
     pub fn compile_bytes(&self, bytes: &[u8]) -> Result<Arc<Component>> {
-        let component = Component::new(&self.engine, bytes).context("compiling component bytes")?;
+        let component = Component::new(&self.engine, bytes)
+            .map_err(|e| anyhow::anyhow!("compiling component bytes: {e:#}"))?;
         Ok(Arc::new(component))
     }
 
@@ -138,13 +138,15 @@ impl WasmEngine {
             + wasmtime_wasi_http::WasiHttpView
             + crate::data::PostgresHost
             + crate::data::RedisHost
-            + Send,
+            + Send
+            + 'static,
     >(
         &self,
     ) -> Result<Linker<T>> {
         let mut linker = Linker::new(&self.engine);
-        wasmtime_wasi::add_to_linker_async(&mut linker)?;
-        wasmtime_wasi_http::add_only_http_to_linker_async(&mut linker)?;
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
+            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
         crate::data::DataBindings::add_to_linker(&mut linker)?;
         Ok(linker)
     }

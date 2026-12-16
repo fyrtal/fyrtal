@@ -152,10 +152,10 @@ pub async fn tell(
     let wanted = "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = $1 AND u.notices";
     let mut to: Vec<String> = Vec::new();
     if let Audience::Starter(who) = audience {
-        to = sqlx::query(&format!("{wanted} AND u.email = $2")).bind(org).bind(who).fetch_all(&mut **tx).await?.iter().map(|r| r.get(0)).collect();
+        to = sqlx::query(sqlx::AssertSqlSafe(format!("{wanted} AND u.email = $2"))).bind(org).bind(who).fetch_all(&mut **tx).await?.iter().map(|r| r.get(0)).collect();
     }
     if to.is_empty() {
-        to = sqlx::query(&format!("{wanted} AND m.role = ANY($2) ORDER BY u.email"))
+        to = sqlx::query(sqlx::AssertSqlSafe(format!("{wanted} AND m.role = ANY($2) ORDER BY u.email")))
             .bind(org)
             .bind(roles)
             .fetch_all(&mut **tx)
@@ -325,7 +325,7 @@ const HOOKS_SELECT: &str = "SELECT id, kind, name, url_host, created_by, extract
 
 async fn list_hooks(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (_, org) = user(&state, &headers, OWNER).await?;
-    let rows = sqlx::query(&format!("{HOOKS_SELECT} WHERE org_id = $1 ORDER BY created_at")).bind(org).fetch_all(&state.pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{HOOKS_SELECT} WHERE org_id = $1 ORDER BY created_at"))).bind(org).fetch_all(&state.pool).await?;
     Ok(Json(json!({ "hooks": rows.iter().map(hook_json).collect::<Vec<_>>() })))
 }
 

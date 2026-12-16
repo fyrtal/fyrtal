@@ -593,7 +593,7 @@ pub(crate) async fn serving(
     projects: &[Uuid],
     port: u16,
 ) -> ApiResult<BTreeMap<(Uuid, String), Vec<String>>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT project_id, service, service_address, healthy FROM (
              SELECT p.project_id, p.service, p.service_address,
                     (COALESCE(p.status->>'health', '') = 'healthy'
@@ -612,7 +612,7 @@ pub(crate) async fn serving(
              WHERE p.state = 'active' AND p.service_address IS NOT NULL AND {condition}
          ) s
          ORDER BY s.sort_id"
-    ))
+    )))
     .bind(projects)
     .fetch_all(&state.pool)
     .await?;
@@ -829,7 +829,7 @@ async fn open_secrets(state: &AppState, project: Uuid) -> ApiResult<ProjectSecre
     };
     let key = crate::deploy::open_project_key(state, project, &sealed_key)?;
     for (table, generated) in [("secrets", false), ("internal_secrets", true)] {
-        let rows = sqlx::query(&format!("SELECT name, value FROM {table} WHERE project_id = $1"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT name, value FROM {table} WHERE project_id = $1")))
             .bind(project)
             .fetch_all(&state.pool)
             .await?;

@@ -522,7 +522,7 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
     let month = Month::containing(now());
     let so_far = lines(&periods(&mut tx, org, month).await?, month, now(), &state.prices);
     let so_far_cents: i64 = so_far.iter().map(Line::cents).sum();
-    let invoices: Vec<Value> = sqlx::query(&format!("{INVOICE} WHERE i.org_id = $1 ORDER BY i.issued_at DESC LIMIT 36"))
+    let invoices: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{INVOICE} WHERE i.org_id = $1 ORDER BY i.issued_at DESC LIMIT 36")))
         .bind(org)
         .fetch_all(&mut *tx)
         .await?
@@ -621,7 +621,7 @@ async fn set_details(State(state): State<AppState>, headers: HeaderMap, Json(bod
 /// One invoice in full. An organization reads its own; operators read any.
 async fn invoice(State(state): State<AppState>, headers: HeaderMap, Path(number): Path<String>) -> ApiResult<Json<Value>> {
     let (actor, org) = user(&state, &headers, READ).await?;
-    let row = sqlx::query(&format!("{INVOICE} WHERE i.number = $1 AND (i.org_id = $2 OR $3)"))
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{INVOICE} WHERE i.number = $1 AND (i.org_id = $2 OR $3)")))
         .bind(&number)
         .bind(org)
         .bind(actor.operator && actor.role == "owner")
@@ -638,7 +638,7 @@ async fn invoice(State(state): State<AppState>, headers: HeaderMap, Path(number)
 
 async fn all_invoices(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     operator(&state, &headers).await?;
-    let invoices: Vec<Value> = sqlx::query(&format!("{INVOICE} ORDER BY i.issued_at DESC LIMIT 500"))
+    let invoices: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{INVOICE} ORDER BY i.issued_at DESC LIMIT 500")))
         .fetch_all(&state.pool)
         .await?
         .iter()

@@ -1546,14 +1546,14 @@ fn usage_json(r: &sqlx::postgres::PgRow) -> Value {
 /// The caller's own organization: what it reserves and what it may.
 async fn organization(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (_, org) = user(&state, &headers, READ).await?;
-    let row = sqlx::query(&format!("{USAGE} WHERE o.id = $1")).bind(org).fetch_one(&state.pool).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{USAGE} WHERE o.id = $1"))).bind(org).fetch_one(&state.pool).await?;
     Ok(Json(usage_json(&row)))
 }
 
 /// Every organization of the installation, for its operators.
 async fn organizations(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     operator(&state, &headers).await?;
-    let rows = sqlx::query(&format!("{USAGE} ORDER BY o.created_at")).fetch_all(&state.pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{USAGE} ORDER BY o.created_at"))).fetch_all(&state.pool).await?;
     Ok(Json(json!({ "organizations": rows.iter().map(usage_json).collect::<Vec<_>>() })))
 }
 

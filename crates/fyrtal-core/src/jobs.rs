@@ -47,9 +47,9 @@ fn run_json(r: &sqlx::postgres::PgRow) -> Value {
 
 /// The most recent run of each of the project's jobs.
 pub async fn latest_runs(state: &AppState, project: Uuid) -> ApiResult<Vec<Value>> {
-    Ok(sqlx::query(&format!(
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
         "{RUNS} WHERE j.id IN (SELECT max(id) FROM job_runs WHERE project_id = $1 GROUP BY job) ORDER BY j.job"
-    ))
+    )))
     .bind(project)
     .fetch_all(&state.pool)
     .await?
@@ -65,7 +65,7 @@ pub async fn list_runs(
 ) -> ApiResult<Json<Value>> {
     let (_, org) = user(&state, &headers, READ).await?;
     let project = project_id(&state, org, &name).await?;
-    let runs: Vec<Value> = sqlx::query(&format!("{RUNS} WHERE j.project_id = $1 ORDER BY j.id DESC LIMIT 100"))
+    let runs: Vec<Value> = sqlx::query(sqlx::AssertSqlSafe(format!("{RUNS} WHERE j.project_id = $1 ORDER BY j.id DESC LIMIT 100")))
         .bind(project)
         .fetch_all(&state.pool)
         .await?

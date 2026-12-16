@@ -29,7 +29,7 @@ use wasmtime::component::Linker;
 wasmtime::component::bindgen!({
     path: "wit",
     world: "data-host",
-    async: true,
+    imports: { default: async },
 });
 
 pub use fyrtal::data::postgres::{Host as PostgresHost, QueryResult};
@@ -91,9 +91,11 @@ impl DataBindings {
     }
 
     /// Registers both `fyrtal:data/postgres` and `fyrtal:data/redis` into a Wasmtime `Linker`.
-    pub fn add_to_linker<T: PostgresHost + RedisHost + Send>(linker: &mut Linker<T>) -> Result<()> {
-        fyrtal::data::postgres::add_to_linker(linker, |s| s)?;
-        fyrtal::data::redis::add_to_linker(linker, |s| s)?;
+    pub fn add_to_linker<T: PostgresHost + RedisHost + Send + 'static>(linker: &mut Linker<T>) -> Result<()> {
+        fyrtal::data::postgres::add_to_linker::<T, wasmtime::component::HasSelf<T>>(linker, |s| s)
+            .map_err(|e| anyhow!("{e:#}"))?;
+        fyrtal::data::redis::add_to_linker::<T, wasmtime::component::HasSelf<T>>(linker, |s| s)
+            .map_err(|e| anyhow!("{e:#}"))?;
         Ok(())
     }
 

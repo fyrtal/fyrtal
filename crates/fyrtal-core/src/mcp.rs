@@ -715,7 +715,7 @@ async fn tool_get_project(state: &AppState, actor: &Actor, org: Uuid, args: &Val
             .collect(),
         Err(e) => return api_err_to_tool(e.into()),
     };
-    let active_deploy: Option<Value> = match sqlx::query(&format!("{DEPLOYS} LIMIT 1"))
+    let active_deploy: Option<Value> = match sqlx::query(sqlx::AssertSqlSafe(format!("{DEPLOYS} LIMIT 1")))
         .bind(pid)
         .fetch_optional(&state.pool)
         .await
@@ -1114,7 +1114,7 @@ async fn tool_list_deploys(state: &AppState, actor: &Actor, org: Uuid, args: &Va
         Err(e) => return e,
     };
     let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(20).clamp(1, 50);
-    let rows = match sqlx::query(&format!("{DEPLOYS} LIMIT $2"))
+    let rows = match sqlx::query(sqlx::AssertSqlSafe(format!("{DEPLOYS} LIMIT $2")))
         .bind(pid)
         .bind(limit)
         .fetch_all(&state.pool)
@@ -1165,7 +1165,7 @@ async fn tool_get_deploy(state: &AppState, actor: &Actor, org: Uuid, args: &Valu
         .fetch_optional(&state.pool)
         .await
     } else {
-        sqlx::query(&format!("{DEPLOYS} LIMIT 1"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("{DEPLOYS} LIMIT 1")))
             .bind(pid)
             .fetch_optional(&state.pool)
             .await
@@ -1305,7 +1305,7 @@ async fn tool_wait_for_deploy(state: &AppState, actor: &Actor, org: Uuid, args: 
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
 
     loop {
-        let deploy_row = match sqlx::query(&format!("{DEPLOYS} LIMIT 1"))
+        let deploy_row = match sqlx::query(sqlx::AssertSqlSafe(format!("{DEPLOYS} LIMIT 1")))
             .bind(pid)
             .fetch_optional(&state.pool)
             .await

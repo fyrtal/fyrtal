@@ -627,7 +627,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
 
 pub async fn migrate_with_extra(pool: &PgPool, extra: &[&str]) -> Result<()> {
     for statement in SCHEMA.iter().chain(extra) {
-        sqlx::query(statement).execute(pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(*statement)).execute(pool).await?;
     }
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use fyrtal_spec::func::FunctionSpec;
 use http::{Request, Response, StatusCode};
@@ -13,15 +13,12 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use tokio::sync::Semaphore;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
-use wasmtime_wasi::pipe::MemoryOutputPipe;
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiView};
-use wasmtime_wasi_http::bindings::http::types::ErrorCode;
-use wasmtime_wasi_http::bindings::Proxy;
-use wasmtime_wasi_http::body::HyperOutgoingBody;
-use wasmtime_wasi_http::types::{
-    HostFutureIncomingResponse, IncomingResponse, OutgoingRequestConfig,
+use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi_http::p2::bindings::Proxy;
+use wasmtime_wasi_http::{
+    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
 };
-use wasmtime_wasi_http::{HttpError, HttpResult, WasiHttpCtx, WasiHttpView};
 
 use crate::data::{DataBindings, PostgresHost, QueryResult, RedisHost, RedisValue};
 use crate::engine::WasmEngine;
@@ -57,14 +54,24 @@ struct Limits {
 }
 
 impl ResourceLimiter for Limits {
-    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> std::result::Result<bool, wasmtime::Error> {
         let allowed = self.inner.memory_growing(current, desired, maximum)?;
         if !allowed {
             self.refused.store(true, Ordering::Relaxed);
         }
         Ok(allowed)
     }
-    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> std::result::Result<bool, wasmtime::Error> {
         let allowed = self.inner.table_growing(current, desired, maximum)?;
         if !allowed {
             self.refused.store(true, Ordering::Relaxed);
@@ -112,9 +119,11 @@ pub struct HostState {
     http: WasiHttpCtx,
     table: ResourceTable,
     limits: Limits,
-    outbound: OutboundPolicy,
+    outbound: OutboundHooks,
     data: DataBindings,
 }
+
+struct OutboundHooks(OutboundPolicy);
 
 impl PostgresHost for HostState {
     async fn query(
@@ -208,70 +217,88 @@ impl RedisHost for HostState {
 }
 
 impl WasiView for HostState {
-    fn table(&mut self) -> &mut ResourceTable {
-        &mut self.table
-    }
-    fn ctx(&mut self) -> &mut WasiCtx {
-        &mut self.wasi
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
 }
 
 impl WasiHttpView for HostState {
-    fn ctx(&mut self) -> &mut WasiHttpCtx {
-        &mut self.http
+    fn http(&mut self) -> WasiHttpCtxView<'_> {
+        WasiHttpCtxView {
+            ctx: &mut self.http,
+            table: &mut self.table,
+            hooks: &mut self.outbound,
+        }
     }
-    fn table(&mut self) -> &mut ResourceTable {
-        &mut self.table
-    }
+}
 
+impl WasiHttpHooks for OutboundHooks {
     /// Intercepts every outbound HTTP request from the Wasm guest so `uses:` calls
     /// go over project mTLS and external calls are strictly gated by `egress:` + SSRF filter.
     fn send_request(
         &mut self,
-        request: http::Request<HyperOutgoingBody>,
-        config: OutgoingRequestConfig,
-    ) -> HttpResult<HostFutureIncomingResponse> {
-        let policy = self.outbound.clone();
-        let handle = wasmtime_wasi::runtime::spawn(async move {
+        request: http::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        _fut: Box<dyn std::future::Future<Output = std::result::Result<(), wasmtime_wasi_http::Error>> + Send>,
+    ) -> Box<
+        dyn std::future::Future<
+                Output = wasmtime_wasi_http::Result<(
+                    http::Response<WasiBody>,
+                    Box<dyn std::future::Future<Output = std::result::Result<(), wasmtime_wasi_http::Error>> + Send>,
+                )>,
+            > + Send,
+    > {
+        let policy = self.0.clone();
+        let timeout = options
+            .and_then(|o| o.first_byte_timeout)
+            .unwrap_or(Duration::from_secs(60));
+        Box::new(async move {
             let (parts, body) = request.into_parts();
             let collected = match collect_limited(body, MAX_OUTBOUND_BODY_BYTES).await {
                 Ok(Some(c)) => c,
                 Ok(None) => {
-                    return Ok(Err(ErrorCode::HttpRequestBodySize(Some(MAX_OUTBOUND_BODY_BYTES as u64))));
+                    return Err(wasmtime_wasi_http::Error::HttpRequestBodySize(Some(
+                        MAX_OUTBOUND_BODY_BYTES as u64,
+                    )));
                 }
                 Err(e) => {
-                    return Ok(Err(ErrorCode::InternalError(Some(format!("outbound request: {e}")))));
+                    return Err(wasmtime_wasi_http::Error::InternalError(Some(format!(
+                        "outbound request: {e}"
+                    ))));
                 }
             };
             let flat_req = Request::from_parts(parts, collected);
-            let call = tokio::time::timeout(config.first_byte_timeout, policy.send(flat_req)).await;
+            let call = tokio::time::timeout(timeout, policy.send(flat_req)).await;
             match call {
                 Ok(Ok(resp)) => {
                     let (rparts, rbytes) = resp.into_parts();
-                    let boxed: HyperOutgoingBody = Full::new(rbytes)
+                    let boxed: WasiBody = Full::new(rbytes)
                         .map_err(|never| match never {})
-                        .boxed();
+                        .boxed_unsync();
                     let hyper_resp = Response::from_parts(rparts, boxed);
-                    let worker = wasmtime_wasi::runtime::spawn(async {});
-                    Ok(Ok(IncomingResponse {
-                        resp: hyper_resp,
-                        worker: Some(worker),
-                        between_bytes_timeout: config.between_bytes_timeout,
-                    }))
+                    Ok((
+                        hyper_resp,
+                        Box::new(async { Ok(()) })
+                            as Box<dyn std::future::Future<Output = _> + Send>,
+                    ))
                 }
                 Ok(Err(e)) => {
                     if e.downcast_ref::<crate::outbound::Denied>().is_some() {
-                        Ok(Err(ErrorCode::HttpRequestDenied))
+                        Err(wasmtime_wasi_http::Error::HttpRequestDenied)
                     } else if e.downcast_ref::<crate::outbound::ResponseTooLarge>().is_some() {
-                        Ok(Err(ErrorCode::HttpResponseBodySize(Some(MAX_OUTBOUND_BODY_BYTES as u64))))
+                        Err(wasmtime_wasi_http::Error::HttpResponseBodySize(Some(
+                            MAX_OUTBOUND_BODY_BYTES as u64,
+                        )))
                     } else {
-                        Ok(Err(ErrorCode::ConnectionRefused))
+                        Err(wasmtime_wasi_http::Error::ConnectionRefused)
                     }
                 }
-                Err(_) => Ok(Err(ErrorCode::ConnectionTimeout)),
+                Err(_) => Err(wasmtime_wasi_http::Error::ConnectionTimeout),
             }
-        });
-        Ok(HostFutureIncomingResponse::Pending(handle))
+        })
     }
 }
 
@@ -280,9 +307,9 @@ impl WasiHttpView for HostState {
 pub fn check_component(linker: &Linker<HostState>, component: &Component) -> Result<()> {
     let pre = linker
         .instantiate_pre(component)
-        .context("the component imports an interface this runtime does not provide")?;
-    wasmtime_wasi_http::bindings::ProxyPre::new(pre)
-        .context("the component does not export wasi:http/incoming-handler")?;
+        .map_err(|e| anyhow!("the component imports an interface this runtime does not provide: {e:#}"))?;
+    wasmtime_wasi_http::p2::bindings::ProxyPre::new(pre)
+        .map_err(|e| anyhow!("the component does not export wasi:http/incoming-handler: {e:#}"))?;
     Ok(())
 }
 
@@ -344,7 +371,7 @@ pub async fn invoke(
         http: WasiHttpCtx::new(),
         table: ResourceTable::new(),
         limits: Limits { inner: limits, refused: Arc::clone(&out_of_memory) },
-        outbound: func.outbound.clone(),
+        outbound: OutboundHooks(func.outbound.clone()),
         data: func.data.clone(),
     };
 
@@ -358,7 +385,7 @@ pub async fn invoke(
     store.epoch_deadline_callback(move |_| {
         if Instant::now() >= deadline {
             past_deadline.store(true, Ordering::Relaxed);
-            return Err(anyhow!("function ran past its timeout"));
+            return Err(wasmtime::Error::msg("function ran past its timeout"));
         }
         Ok(UpdateDeadline::Yield(1))
     });
@@ -368,21 +395,23 @@ pub async fn invoke(
     let body_too_large = Arc::clone(&too_large);
     let exec = tokio::time::timeout(wall_limit, async move {
         let (parts, body) = req.into_parts();
-        let incoming = Request::from_parts(parts, Full::new(body).map_err(|n| match n {}).boxed());
+        let incoming = Request::from_parts(parts, Full::new(body));
         let wasi_req = store
             .data_mut()
-            .new_incoming_request(wasmtime_wasi_http::bindings::http::types::Scheme::Https, incoming)
-            .context("building WASI incoming request")?;
+            .http()
+            .new_incoming_request(wasmtime_wasi_http::p2::bindings::http::types::Scheme::Https, incoming)
+            .map_err(|e| anyhow!("building WASI incoming request: {e:#}"))?;
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let wasi_out = store
             .data_mut()
+            .http()
             .new_response_outparam(tx)
-            .context("building WASI response outparam")?;
+            .map_err(|e| anyhow!("building WASI response outparam: {e:#}"))?;
 
         let proxy = Proxy::instantiate_async(&mut store, &func.component, linker)
             .await
-            .context("instantiating Wasm component")?;
+            .map_err(|e| anyhow!("instantiating Wasm component: {e:#}"))?;
 
         // The response is read while the guest runs: the body channel holds only a couple
         // of chunks, so a guest writing a larger body blocks until the host drains it.
@@ -425,7 +454,7 @@ pub async fn invoke(
         drop(store);
         match (respond.await, call_res) {
             (Some(Ok(resp)), _) => Ok(resp),
-            (_, Err(trap)) => Err(trap),
+            (_, Err(trap)) => Err(anyhow!("{trap:#}")),
             (Some(Err(e)), Ok(())) => Err(e),
             (None, Ok(())) => Err(anyhow!("guest finished without writing an HTTP response")),
         }
@@ -488,5 +517,5 @@ pub async fn invoke(
     }
 }
 
-// Re-export HttpError so callers can inspect WASI HTTP errors if needed.
-pub type WasiHttpError = HttpError;
+// Re-export WASI HTTP error so callers can inspect WASI HTTP errors if needed.
+pub type WasiHttpError = wasmtime_wasi_http::Error;

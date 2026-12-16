@@ -218,7 +218,7 @@ impl fyrtal_acme::Solver for Challenges<'_> {
             // The authority may ask any edge, so all dedicated edge hosts (or all hosts when
             // edges are co-located on compute hosts) must have the answer.
             for _ in 0..60 {
-                let row = sqlx::query(&format!(
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "WITH online AS (
                         SELECT role, ({edge_behind}) AS behind
                         FROM hosts h WHERE h.last_seen_at > now() - make_interval(secs => $1)
@@ -230,7 +230,7 @@ impl fyrtal_acme::Solver for Challenges<'_> {
                      )
                      SELECT count(*) AS total, count(*) FILTER (WHERE behind) AS behind FROM targets",
                     edge_behind = db::EDGE_BEHIND
-                ))
+                )))
                 .bind(db::HOST_SEEN_WITHIN_SECS as f64)
                 .fetch_one(&self.state.pool)
                 .await?;
