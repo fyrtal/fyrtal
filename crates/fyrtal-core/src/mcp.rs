@@ -1874,7 +1874,8 @@ spec:
   jobs: {{ ... }}
   buckets: {{ ... }}
   logs:
-    loki: <service-name>        # optional: forward all pod logs to a Loki service in this project
+    loki: <service-name>          # optional: forward all pod logs to a Loki service in this project
+    victoriaLogs: <service-name>  # or to a VictoriaLogs service in this project (or url + format: loki|victorialogs|otlp|json)
 ```
 
 ## `spec.services.<name>`

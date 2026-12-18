@@ -10,7 +10,7 @@ These pages are for people who run their applications on a Fyrtal installation. 
 | [Databases](databases.md) | PostgreSQL and Redis: connecting, snapshots, putting data back, copying data in |
 | [Secrets](secrets.md) | Setting them, what happens when one changes, registry credentials |
 | [Hostnames](hostnames.md) | The hostname you get, bringing your own, certificates |
-| [Looking at what runs](observing.md) | Logs, usage, a terminal, Prometheus metrics, logs to your own Loki |
+| [Looking at what runs](observing.md) | Logs, usage, a terminal, Prometheus metrics, logs to your own Loki or VictoriaLogs |
 | [Moving in](moving-in.md) | Translating Compose, Heroku, Fly and Kubernetes configuration |
 | [People and access](account.md) | Roles, invitations, API tokens, a second factor, deleting an account |
 | [Billing](billing.md) | What you pay for, invoices, cards |

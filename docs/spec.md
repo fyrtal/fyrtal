@@ -50,7 +50,7 @@ The names of projects, services, jobs and databases are 1 to 30 characters of `a
 | `spec.environment` | no | A label that is part of every service's identity. Default `production` |
 | `spec.arch` | no | `amd64` or `arm64`, to pin the kind of machine. Without it Fyrtal chooses |
 | `spec.secrets` | no | Names of secrets every pod receives as environment variables. See [Secrets](secrets.md) |
-| `spec.logs.loki` | no | A service of this project that the logs of every pod are sent to. See [Looking at what runs](observing.md) |
+| `spec.logs` | no | Log shipping destination: in-project `loki: <service>`, in-project `victoriaLogs: <service>`, or external `url` + optional `format` (`loki`, `victorialogs`, `otlp`, `json`), `tokenSecret`, `tokenHeader`. See [Looking at what runs](observing.md) |
 | `spec.routes` | no | Path-based public routing: `hostname -> { "/prefix": service }`. Longest path prefix wins; dispatched over project mTLS |
 | `spec.services` | no | Long-running programs |
 | `spec.jobs` | no | Programs that run to the end |

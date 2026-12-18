@@ -1397,16 +1397,16 @@ export function setRoute(text, hostname, pathPrefix, serviceName) {
  * (indented deeper than the key) go with the block. The same rule applies to
  * the section key when the section becomes empty and is removed.
  */
-/** Finds `spec.logs.loki` when `spec.logs` is a block mapping. */
-function findLogsLoki(doc) {
+/** Finds `spec.logs.loki` or `spec.logs.victoriaLogs` when `spec.logs` is a block mapping. */
+function findLogsService(doc) {
   const logs = doc.model.specKids && doc.model.specKids.find((k) => k.key === 'logs');
   if (!logs || logs.value !== '') return null;
   const kids = entriesIn(doc, logs.i + 1, logs.end, logs.indent);
-  const loki = kids.find((k) => k.key === 'loki');
-  if (!loki || loki.value === '') return null;
-  const quoted = loki.value[0] === '"' || loki.value[0] === "'";
-  const value = quoted ? decodeQuoted(loki.value) : loki.value;
-  return value === null ? null : { logs, kids, loki, value };
+  const entry = kids.find((k) => k.key === 'loki' || k.key === 'victoriaLogs');
+  if (!entry || entry.value === '') return null;
+  const quoted = entry.value[0] === '"' || entry.value[0] === "'";
+  const value = quoted ? decodeQuoted(entry.value) : entry.value;
+  return value === null ? null : { logs, kids, entry, value };
 }
 
 /** Finds `databases.<db>.backup.bucket` references to `bucketName`. */
@@ -1476,12 +1476,12 @@ export function removeResource(text, name) {
       refresh(doc);
     }
   }
-  const logsRef = findLogsLoki(doc);
+  const logsRef = findLogsService(doc);
   if (logsRef && logsRef.value === name) {
     if (logsRef.kids.filter((k) => k.key !== null).length === 1) {
       removeRange(doc, attachedStart(doc, logsRef.logs.i), logsRef.logs.end, doc.model.spec.i);
     } else {
-      removeRange(doc, attachedStart(doc, logsRef.loki.i), logsRef.loki.end, logsRef.logs.i);
+      removeRange(doc, attachedStart(doc, logsRef.entry.i), logsRef.entry.end, logsRef.logs.i);
     }
     refresh(doc);
   }
@@ -1522,9 +1522,9 @@ export function renameResource(text, oldName, newName) {
       return true;
     });
   }
-  const logsRef = findLogsLoki(doc);
+  const logsRef = findLogsService(doc);
   if (logsRef && logsRef.value === oldName) {
-    replaceValue(doc, logsRef.loki, written);
+    replaceValue(doc, logsRef.entry, written);
     refresh(doc);
   }
   if (res.kind === 'bucket') {

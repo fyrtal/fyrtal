@@ -40,7 +40,7 @@ use hyper::header::{HeaderName, HeaderValue, HOST, UPGRADE};
 use hyper::{Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::server::ResolvesServerCertUsingSni;
+use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
 use serde::Deserialize;
@@ -106,14 +106,36 @@ struct Entry {
 
 type Shared = Arc<RwLock<Option<TlsAcceptor>>>;
 
-/// Builds the SNI certificate resolver from `public.json`.
-fn build_sni_resolver(json: &[u8]) -> Result<(Arc<rustls::crypto::CryptoProvider>, Arc<ResolvesServerCertUsingSni>)> {
+#[derive(Debug)]
+struct WildcardSniResolver {
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    wildcard: HashMap<String, Arc<CertifiedKey>>,
+}
+
+impl ResolvesServerCert for WildcardSniResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name()?.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(cert) = self.exact.get(&sni) {
+            return Some(cert.clone());
+        }
+        if let Some((_, parent)) = sni.split_once('.') {
+            if let Some(cert) = self.wildcard.get(parent) {
+                return Some(cert.clone());
+            }
+        }
+        None
+    }
+}
+
+/// Builds the SNI certificate resolver from `public.json` (supporting exact and `*.parent` wildcards).
+fn build_sni_resolver(json: &[u8]) -> Result<(Arc<rustls::crypto::CryptoProvider>, Arc<dyn ResolvesServerCert>)> {
     let entries: Vec<Entry> = serde_json::from_slice(json).context("reading the public certificates")?;
     if entries.is_empty() {
         bail!("no public certificate yet");
     }
     let provider = fyrtal_pki::tls::pqc_public_provider();
-    let mut by_name = ResolvesServerCertUsingSni::new();
+    let mut exact = HashMap::new();
+    let mut wildcard = HashMap::new();
     for e in &entries {
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut e.cert_pem.as_bytes())
             .collect::<Result<_, _>>()
@@ -125,9 +147,15 @@ fn build_sni_resolver(json: &[u8]) -> Result<(Arc<rustls::crypto::CryptoProvider
         certified
             .keys_match()
             .with_context(|| format!("certificate and key for {} do not match", e.hostname))?;
-        by_name.add(&e.hostname, certified)?;
+        let name = e.hostname.trim_end_matches('.').to_ascii_lowercase();
+        let certified = Arc::new(certified);
+        if let Some(parent) = name.strip_prefix("*.") {
+            wildcard.insert(parent.to_string(), certified);
+        } else {
+            exact.insert(name, certified);
+        }
     }
-    Ok((provider, Arc::new(by_name)))
+    Ok((provider, Arc::new(WildcardSniResolver { exact, wildcard })))
 }
 
 /// Builds the listener's settings: one certificate per hostname, chosen by the
@@ -197,8 +225,8 @@ async fn reload_loop(path: PathBuf, shared: Shared, log: Log, reload: Arc<tokio:
 }
 
 /// Reads the PROXY protocol header an edge sends first, checks the edge's
-/// signature on it, and returns the caller's address.
-async fn read_proxy_header<R: AsyncRead + Unpin>(stream: &mut R, key: &[u8], now_secs: u64) -> Result<SocketAddr> {
+/// signature on it against any active key in `keys`, and returns the caller's address.
+async fn read_proxy_header_any<R: AsyncRead + Unpin>(stream: &mut R, keys: &[Vec<u8>], now_secs: u64) -> Result<SocketAddr> {
     let mut head = [0u8; 16];
     stream.read_exact(&mut head).await.context("the connection ended before its header")?;
     // Only "this connection is on behalf of that caller" is accepted; the edge sends nothing else.
@@ -237,14 +265,23 @@ async fn read_proxy_header<R: AsyncRead + Unpin>(stream: &mut R, key: &[u8], now
                 bail!("the edge's signature is from another time");
             }
             let signed = [SIGNED_AS, time, &[head[13]], &body[..addresses]].concat();
-            // Compared without stopping at the first difference.
-            ring::hmac::verify(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), &signed, mac)
-                .map_err(|_| anyhow!("the edge's signature is not right"))?;
+            // Compared without stopping at the first difference across every key in the overlap ring.
+            let ok = keys.iter().any(|key| {
+                ring::hmac::verify(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), &signed, mac).is_ok()
+            });
+            if !ok {
+                bail!("the edge's signature is not right");
+            }
             return Ok(caller);
         }
         rest = &rest[3 + size..];
     }
     bail!("the header carries no signature of an edge")
+}
+
+#[cfg(test)]
+async fn read_proxy_header<R: AsyncRead + Unpin>(stream: &mut R, key: &[u8], now_secs: u64) -> Result<SocketAddr> {
+    read_proxy_header_any(stream, &[key.to_vec()], now_secs).await
 }
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -899,7 +936,7 @@ async fn route(
 async fn serve_one(
     mut tcp: TcpStream,
     acceptor: TlsAcceptor,
-    key: Vec<u8>,
+    keys: Vec<Vec<u8>>,
     app: SocketAddr,
     pool: Arc<LocalPool>,
     peer_pool: Arc<PeerPool>,
@@ -909,7 +946,7 @@ async fn serve_one(
 ) -> Result<()> {
     let _ = tcp.set_nodelay(true);
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let caller = timeout(HANDSHAKE_TIMEOUT, read_proxy_header(&mut tcp, &key, now))
+    let caller = timeout(HANDSHAKE_TIMEOUT, read_proxy_header_any(&mut tcp, &keys, now))
         .await
         .map_err(|_| anyhow!("no header in time"))??
         .ip();
@@ -949,13 +986,26 @@ async fn serve_one(
     Ok(())
 }
 
-/// The edge's key as the agent wrote it, in hexadecimal.
-pub(crate) fn read_key(path: &Path) -> Option<Vec<u8>> {
+/// The edge's key(s) as the agent wrote them, one hexadecimal key per line
+/// (line 1 = current key, optional line 2 = previous key during rotation overlap).
+pub(crate) fn read_keys(path: &Path) -> Option<Vec<Vec<u8>>> {
     let text = std::fs::read_to_string(path).ok()?;
-    let text = text.trim();
-    (text.len().is_multiple_of(2) && !text.is_empty())
-        .then(|| (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect())
-        .flatten()
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let hex = line.trim();
+        if hex.is_empty() {
+            continue;
+        }
+        if let Some(decoded) = hex
+            .len()
+            .is_multiple_of(2)
+            .then(|| (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>())
+            .flatten()
+        {
+            keys.push(decoded);
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
 }
 
 /// Accepts public connections on `listener` until the task is aborted.
@@ -1004,7 +1054,7 @@ pub async fn serve_with_router_and_udp(
     let pool = Arc::new(LocalPool::default());
     let peer_pool = Arc::new(PeerPool::default());
     let key_path = edge_key_path(&certificates);
-    let mut key: Option<Vec<u8>> = None;
+    let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut key_read: Option<tokio::time::Instant> = None;
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let advertise_h3 = public_udp.is_some();
@@ -1045,16 +1095,18 @@ pub async fn serve_with_router_and_udp(
         // The key is looked at again from time to time, not for every connection.
         if key_read.is_none_or(|t| t.elapsed() >= RELOAD_EVERY) {
             key_read = Some(tokio::time::Instant::now());
-            let found = read_key(&key_path);
-            if found.is_some() && key.is_none() {
-                note(&log, "public", "the edge's key is here; callers' addresses can be believed");
+            if let Some(found) = read_keys(&key_path) {
+                if keys.is_empty() {
+                    note(&log, "public", "the edge's key is here; callers' addresses can be believed");
+                }
+                keys = found;
             }
-            key = found.or(key);
         }
         // Without the edge's key nobody's word about the caller can be checked.
-        let Some(key) = key.clone() else {
+        if keys.is_empty() {
             continue;
-        };
+        }
+        let conn_keys = keys.clone();
         // Failed handshakes are not logged: this port faces the internet, and
         // anyone could fill the pod's log.
         let flow = flow.clone();
@@ -1063,7 +1115,7 @@ pub async fn serve_with_router_and_udp(
         let peer_pool = peer_pool.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            if serve_one(tcp, acceptor, key, app, pool, peer_pool, router, &flow, advertise_h3).await.is_err() {
+            if serve_one(tcp, acceptor, conn_keys, app, pool, peer_pool, router, &flow, advertise_h3).await.is_err() {
                 flow.fail();
             }
         });
@@ -1813,6 +1865,35 @@ mod tests {
         front_task.abort();
         api_task.abort();
         peer_app.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dual_key_overlap_accepts_both_current_and_previous_edge_keys() {
+        let current = b"new-edge-key-0123456789abcdef012";
+        let previous = b"old-edge-key-fedcba9876543210fed";
+        let unknown = b"wrong-edge-key-00000000000000000";
+        let keys = vec![current.to_vec(), previous.to_vec()];
+        let src: SocketAddr = "203.0.113.7:44444".parse().unwrap();
+        let dst: SocketAddr = "198.51.100.1:443".parse().unwrap();
+
+        let h_new = header(src, dst, current, NOW);
+        let h_old = header(src, dst, previous, NOW);
+        let h_bad = header(src, dst, unknown, NOW);
+
+        assert_eq!(read_proxy_header_any(&mut &h_new[..], &keys, NOW).await.unwrap(), src);
+        assert_eq!(read_proxy_header_any(&mut &h_old[..], &keys, NOW).await.unwrap(), src);
+        assert!(read_proxy_header_any(&mut &h_bad[..], &keys, NOW).await.is_err());
+
+        // Also verify two-line edge.key file parsing.
+        let dir = std::env::temp_dir().join(format!("fyrtal-dual-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_file = dir.join("edge.key");
+        let cur_hex: String = current.iter().map(|b| format!("{b:02x}")).collect();
+        let prev_hex: String = previous.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(&key_file, format!("{cur_hex}\n{prev_hex}\n")).unwrap();
+        let parsed = read_keys(&key_file).unwrap();
+        assert_eq!(parsed, keys);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

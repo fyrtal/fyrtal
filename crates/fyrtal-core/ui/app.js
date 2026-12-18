@@ -2298,6 +2298,30 @@ spec:
         memory: 512Mi
 `,
   },
+  {
+    key: 'victorialogs',
+    label: 'VictoriaLogs',
+    build: (name, zone) => `apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: ${name || 'my-app'}
+spec:
+  zone: ${zone}
+  logs:
+    victoriaLogs: vlogs
+  services:
+    vlogs:
+      image: docker.io/victoriametrics/victoria-logs:v1.15.0
+      port: 9428
+      public: true
+      volume:
+        mount: /victoria-logs-data
+        size: 10Gi
+      resources:
+        cpu: 0.25
+        memory: 256Mi
+`,
+  },
 ];
 
 function specTemplate(name, zone, key = 'web') {

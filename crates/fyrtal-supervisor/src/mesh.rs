@@ -277,6 +277,35 @@ pub struct LogsTo {
     /// A service of the project that takes logs the way Loki does. Without it nothing is sent.
     #[serde(default)]
     pub loki: Option<Loki>,
+    /// A service of the project that takes logs the way VictoriaLogs does.
+    #[serde(default)]
+    pub victoria_logs: Option<Loki>,
+    /// An external HTTP/HTTPS log sink (Loki, VictoriaLogs, OTLP/HTTP JSON, or generic JSON webhook).
+    #[serde(default)]
+    pub external: Option<ExternalLogs>,
+}
+
+impl LogsTo {
+    pub fn is_configured(&self) -> bool {
+        self.loki.is_some() || self.victoria_logs.is_some() || self.external.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct ExternalLogs {
+    pub url: String,
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub token_header: Option<String>,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+fn default_log_format() -> String {
+    "loki".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]

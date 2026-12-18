@@ -23,6 +23,15 @@ inputs:
   ca:
     description: A certificate authority to trust besides the usual ones, in PEM form, for an installation that issues its own certificates
     default: ""
+  action:
+    description: "Operation to run: deploy (default), preview-up, or preview-down"
+    default: "deploy"
+  preview:
+    description: "Preview environment slug (e.g. pr-42) when action is preview-up or preview-down"
+    default: ""
+  clone-db:
+    description: "Optional <source_project>:<database> to copy-on-write clone for preview-up"
+    default: ""
 
 runs:
   using: composite
@@ -66,6 +75,9 @@ runs:
         FYRTAL_SPEC: ${{ inputs.file }}
         FYRTAL_SET: ${{ inputs.set }}
         FYRTAL_TIMEOUT: ${{ inputs.timeout }}
+        FYRTAL_ACTION: ${{ inputs.action }}
+        FYRTAL_PREVIEW: ${{ inputs.preview }}
+        FYRTAL_CLONE_DB: ${{ inputs.clone-db }}
       run: |
         set -euo pipefail
         args=()
@@ -74,4 +86,22 @@ runs:
           [[ -z "${pair//[[:space:]]/}" ]] && continue
           args+=(--set "$pair")
         done <<< "$FYRTAL_SET"
-        "$RUNNER_TEMP/fyrtal" deploy --file "$FYRTAL_SPEC" --timeout "$FYRTAL_TIMEOUT" "${args[@]}"
+        case "$FYRTAL_ACTION" in
+          deploy)
+            "$RUNNER_TEMP/fyrtal" deploy --file "$FYRTAL_SPEC" --timeout "$FYRTAL_TIMEOUT" "${args[@]}"
+            ;;
+          preview-up)
+            [ -n "$FYRTAL_PREVIEW" ] || { echo "::error::inputs.preview is required for preview-up"; exit 1; }
+            clone_args=()
+            [ -n "$FYRTAL_CLONE_DB" ] && clone_args+=(--clone-db "$FYRTAL_CLONE_DB")
+            "$RUNNER_TEMP/fyrtal" preview up --file "$FYRTAL_SPEC" --slug "$FYRTAL_PREVIEW" --timeout "$FYRTAL_TIMEOUT" "${clone_args[@]}" "${args[@]}"
+            ;;
+          preview-down)
+            [ -n "$FYRTAL_PREVIEW" ] || { echo "::error::inputs.preview is required for preview-down"; exit 1; }
+            "$RUNNER_TEMP/fyrtal" preview down --file "$FYRTAL_SPEC" --slug "$FYRTAL_PREVIEW"
+            ;;
+          *)
+            echo "::error::unknown action '$FYRTAL_ACTION' (expected deploy, preview-up, or preview-down)"
+            exit 1
+            ;;
+        esac

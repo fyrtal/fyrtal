@@ -907,6 +907,7 @@ impl Agent {
             "mesh_certs": mesh_certs,
             "public_certs": public_certs,
             "edge_key_hex": desired.edge.get("key").and_then(Value::as_str),
+            "previous_edge_key_hex": desired.edge.get("previous_key").and_then(Value::as_str),
         });
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return;
@@ -1663,7 +1664,11 @@ fn write_endpoints(pods: &Pods, desired: &Desired) {
         }
         if pod.mesh.as_ref().is_some_and(|m| m.public) {
             pods.write_public(&pod.id, desired.private.public.get(&pod.id));
-            pods.write_edge_key(&pod.id, desired.edge["key"].as_str());
+            pods.write_edge_key(
+                &pod.id,
+                desired.edge["key"].as_str(),
+                desired.edge["previous_key"].as_str(),
+            );
         }
     }
 }

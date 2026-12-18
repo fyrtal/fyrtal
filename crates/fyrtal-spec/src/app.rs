@@ -78,11 +78,52 @@ pub struct AppSpec {
     pub routes: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// Loki HTTP push JSON (`{"streams":[{"stream":{...},"values":[[ns,line]]}]}`).
+    #[default]
+    Loki,
+    /// VictoriaLogs JSON line stream (`/insert/jsonline`, one JSON object per line).
+    VictoriaLogs,
+    /// OpenTelemetry OTLP/HTTP JSON (`{"resourceLogs":[...]}`).
+    Otlp,
+    /// Generic JSON webhook (`{"labels":{...},"entries":[{"ts":...,"stream":...,"line":...}]}`).
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogFormat::Loki => "loki",
+            LogFormat::VictoriaLogs => "victorialogs",
+            LogFormat::Otlp => "otlp",
+            LogFormat::Json => "json",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Logs {
     /// A service of this project that takes logs the way Loki does, on its port.
-    pub loki: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loki: Option<String>,
+    /// A service of this project that takes logs the way VictoriaLogs does, on its port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub victoria_logs: Option<String>,
+    /// An external HTTPS URL to ship logs to (Grafana Cloud, VictoriaLogs, Axiom, Better Stack, OTLP, webhook).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Payload format for `url`: `loki` (default), `victorialogs`, `otlp`, or `json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<LogFormat>,
+    /// Optional secret from `spec.secrets` sent as an auth header on `url` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_secret: Option<String>,
+    /// Optional HTTP header name for `tokenSecret` (default: `Authorization` with `Bearer ` prefix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1408,6 +1449,59 @@ impl Application {
         &self.metadata.name
     }
 
+    /// Produces an isolated ephemeral preview spec from this application:
+    /// - names the project `<base>-<slug>` and sets `spec.environment: preview-<slug>`
+    ///   (isolated by mTLS scope and RBAC from production),
+    /// - removes custom `host:` / `spec.routes` (promoting `host:` services to `public: true`
+    ///   so they receive automatic installation preview URLs without colliding with prod),
+    /// - clamps service replicas > 1 down to 1, drops database read replicas, and drops
+    ///   cron schedules on jobs.
+    pub fn for_preview(&self, raw_slug: &str) -> Result<Application, String> {
+        let slug: String = raw_slug
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        if slug.is_empty() || slug.len() > 24 {
+            return Err(format!("preview slug {raw_slug:?} must be 1..24 alphanumeric/hyphen characters"));
+        }
+        let max_base = 48usize.saturating_sub(slug.len() + 1);
+        let base = self.metadata.name.trim_end_matches('-');
+        let base_cut = if base.len() > max_base {
+            base[..max_base].trim_end_matches('-')
+        } else {
+            base
+        };
+        let preview_name = format!("{base_cut}-{slug}");
+        let mut preview = self.clone();
+        preview.metadata.name = preview_name;
+        preview.spec.environment = format!("preview-{slug}");
+        preview.spec.routes.clear();
+        for svc in preview.spec.services.values_mut() {
+            if svc.host.take().is_some() && svc.port.is_some() {
+                svc.public = true;
+            }
+            if svc.replicas > 1 {
+                svc.replicas = 1;
+            }
+        }
+        for func in preview.spec.functions.values_mut() {
+            if func.host.take().is_some() {
+                func.public = true;
+            }
+        }
+        for db in preview.spec.databases.values_mut() {
+            db.read_replicas = 0;
+        }
+        for job in preview.spec.jobs.values_mut() {
+            job.schedule = None;
+        }
+        let yaml = preview.to_yaml()?;
+        Application::parse(&yaml).map_err(|e| e.0.join("; "))
+    }
+
     fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         if self.api_version != API_VERSION {
@@ -1462,10 +1556,52 @@ impl Application {
         }
 
         if let Some(logs) = &s.logs {
-            match s.services.get(&logs.loki) {
-                None => p.push(format!("spec.logs.loki names {:?}, which is not a service of this project", logs.loki)),
-                Some(service) if service.port.is_none() => p.push(format!("spec.logs.loki: services.{} declares no port to send logs to", logs.loki)),
-                Some(_) => {}
+            match (&logs.loki, &logs.victoria_logs, &logs.url) {
+                (Some(loki), None, None) => {
+                    match s.services.get(loki) {
+                        None => p.push(format!("spec.logs.loki names {loki:?}, which is not a service of this project")),
+                        Some(service) if service.port.is_none() => p.push(format!("spec.logs.loki: services.{loki} declares no port to send logs to")),
+                        Some(_) => {}
+                    }
+                    if logs.format.is_some() || logs.token_secret.is_some() || logs.token_header.is_some() {
+                        p.push("spec.logs: format, tokenSecret, and tokenHeader apply only when spec.logs.url is set".to_string());
+                    }
+                }
+                (None, Some(vlogs), None) => {
+                    match s.services.get(vlogs) {
+                        None => p.push(format!("spec.logs.victoriaLogs names {vlogs:?}, which is not a service of this project")),
+                        Some(service) if service.port.is_none() => p.push(format!("spec.logs.victoriaLogs: services.{vlogs} declares no port to send logs to")),
+                        Some(_) => {}
+                    }
+                    if logs.format.is_some() || logs.token_secret.is_some() || logs.token_header.is_some() {
+                        p.push("spec.logs: format, tokenSecret, and tokenHeader apply only when spec.logs.url is set".to_string());
+                    }
+                }
+                (None, None, Some(url)) => {
+                    let trimmed = url.trim();
+                    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) || trimmed.len() <= 8 || trimmed.chars().any(char::is_whitespace) {
+                        p.push(format!("spec.logs.url {url:?} must be an https:// (or http://) URL without spaces"));
+                    }
+                    if let Some(secret) = &logs.token_secret {
+                        if !s.secrets.iter().any(|declared| declared == secret) {
+                            p.push(format!("spec.logs.tokenSecret names {secret:?}, which is not in spec.secrets"));
+                        }
+                    }
+                    if let Some(header) = &logs.token_header {
+                        if header.is_empty()
+                            || header.len() > 128
+                            || !header.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        {
+                            p.push(format!("spec.logs.tokenHeader {header:?} must be a valid HTTP header name"));
+                        }
+                    }
+                }
+                (None, None, None) => {
+                    p.push("spec.logs: set one of loki, victoriaLogs, or url".to_string());
+                }
+                _ => {
+                    p.push("spec.logs: set only one of loki, victoriaLogs, or url, not both".to_string());
+                }
             }
         }
 
@@ -3671,10 +3807,11 @@ fn check_egress_origin(p: &mut Vec<String>, at: &str, origin: &str) {
 }
 
 fn check_hostname(p: &mut Vec<String>, at: &str, host: &str) {
+    let base = host.strip_prefix("*.").unwrap_or(host);
     let ok = host.len() <= 253
-        && host.contains('.')
-        && host.parse::<std::net::Ipv4Addr>().is_err()
-        && host.split('.').all(|label| {
+        && base.contains('.')
+        && base.parse::<std::net::Ipv4Addr>().is_err()
+        && base.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
                 && !label.starts_with('-')
@@ -3826,12 +3963,84 @@ spec:
     fn logs_go_to_a_service_of_the_project_and_change_no_pod() {
         let with = SHOP.replace("  secrets: [SESSION_KEY, PAYMENT_API_KEY]", "  secrets: [SESSION_KEY, PAYMENT_API_KEY]\n  logs:\n    loki: api");
         let app = Application::parse(&with).unwrap();
-        assert_eq!(app.spec.logs, Some(Logs { loki: "api".into() }));
+        assert_eq!(
+            app.spec.logs,
+            Some(Logs {
+                loki: Some("api".into()),
+                victoria_logs: None,
+                url: None,
+                format: None,
+                token_secret: None,
+                token_header: None,
+            })
+        );
         // Where logs go reaches supervisors while pods run, so no pod is replaced for it.
         assert_eq!(app.service_pods("s", &none()), Application::parse(SHOP).unwrap().service_pods("s", &none()));
         assert!(errors(&with.replace("loki: api", "loki: nobody")).iter().any(|m| m.contains("is not a service of this project")));
         assert!(errors(&with.replace("loki: api", "loki: main")).iter().any(|m| m.contains("is not a service")), "a database takes no logs");
         assert!(errors(&with.replace("loki: api", "loki: worker")).iter().any(|m| m.contains("services.worker declares no port")));
+
+        // In-project VictoriaLogs mirrors Loki and changes no pod.
+        let vl = SHOP.replace("  secrets: [SESSION_KEY, PAYMENT_API_KEY]", "  secrets: [SESSION_KEY, PAYMENT_API_KEY]\n  logs:\n    victoriaLogs: api");
+        let vl_app = Application::parse(&vl).unwrap();
+        assert_eq!(
+            vl_app.spec.logs,
+            Some(Logs {
+                loki: None,
+                victoria_logs: Some("api".into()),
+                url: None,
+                format: None,
+                token_secret: None,
+                token_header: None,
+            })
+        );
+        assert_eq!(vl_app.service_pods("s", &none()), Application::parse(SHOP).unwrap().service_pods("s", &none()));
+        assert!(errors(&vl.replace("victoriaLogs: api", "victoriaLogs: nobody")).iter().any(|m| m.contains("is not a service of this project")));
+        assert!(errors(&vl.replace("victoriaLogs: api", "victoriaLogs: worker")).iter().any(|m| m.contains("services.worker declares no port")));
+        assert!(errors(&vl.replace("victoriaLogs: api", "victoriaLogs: api\n    loki: api")).iter().any(|m| m.contains("not both")));
+
+        // External log shipping (Loki / VictoriaLogs / OTLP / JSON webhook with secret token).
+        let ext = SHOP.replace(
+            "  secrets: [SESSION_KEY, PAYMENT_API_KEY]",
+            "  secrets: [SESSION_KEY, PAYMENT_API_KEY, LOG_TOKEN]\n  logs:\n    url: https://logs.example.com/v1/logs\n    format: otlp\n    tokenSecret: LOG_TOKEN\n    tokenHeader: X-API-Key",
+        );
+        let ext_app = Application::parse(&ext).unwrap();
+        assert_eq!(
+            ext_app.spec.logs,
+            Some(Logs {
+                loki: None,
+                victoria_logs: None,
+                url: Some("https://logs.example.com/v1/logs".into()),
+                format: Some(LogFormat::Otlp),
+                token_secret: Some("LOG_TOKEN".into()),
+                token_header: Some("X-API-Key".into()),
+            })
+        );
+        let ext_vl = Application::parse(&ext.replace("format: otlp", "format: victorialogs")).unwrap();
+        assert_eq!(ext_vl.spec.logs.as_ref().and_then(|l| l.format), Some(LogFormat::VictoriaLogs));
+        assert!(errors(&ext.replace("tokenSecret: LOG_TOKEN", "tokenSecret: MISSING")).iter().any(|m| m.contains("not in spec.secrets")));
+        assert!(errors(&ext.replace("url: https://logs.example.com/v1/logs", "url: ftp://bad")).iter().any(|m| m.contains("must be an https://")));
+        assert!(errors(&ext.replace("format: otlp", "loki: api")).iter().any(|m| m.contains("not both")));
+    }
+
+    #[test]
+    fn preview_spec_isolates_environment_strips_custom_hosts_and_scales_down() {
+        let app = Application::parse(SHOP).unwrap();
+        let preview = app.for_preview("PR-42").unwrap();
+        assert_eq!(preview.name(), "acme-shop-pr-42");
+        assert_eq!(preview.spec.environment, "preview-pr-42");
+        assert!(preview.spec.routes.is_empty());
+        for (name, svc) in &preview.spec.services {
+            assert!(svc.host.is_none(), "{name} should have custom host stripped");
+            assert!(svc.replicas <= 1, "{name} should be scaled to <= 1");
+            if app.spec.services[name].host.is_some() {
+                assert!(svc.public, "{name} should be promoted to public: true");
+            }
+        }
+        for job in preview.spec.jobs.values() {
+            assert!(job.schedule.is_none());
+        }
+        assert!(app.for_preview("!!!").is_err());
     }
 
     #[test]

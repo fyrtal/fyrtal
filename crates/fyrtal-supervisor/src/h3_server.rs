@@ -57,7 +57,7 @@ const RETURN_ROUTE_TTL: Duration = Duration::from_secs(180);
 /// Keep QUIC UDP payloads <= 1200 bytes so `1200 + 48 = 1248 <= 1280` IPv6 min MTU.
 const QUIC_MTU: u16 = 1200;
 
-type SharedKey = Arc<RwLock<Option<Vec<u8>>>>;
+type SharedKey = Arc<RwLock<Vec<Vec<u8>>>>;
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -137,7 +137,7 @@ impl ConnectionIdGenerator for FyrtalCidGenerator {
     fn generate_cid(&mut self) -> ConnectionId {
         let mut nonce = [0u8; 3];
         let _ = self.rng.fill(&mut nonce);
-        let key_opt = self.key.read().ok().and_then(|g| g.clone());
+        let key_opt = self.key.read().ok().and_then(|g| g.first().cloned());
         let Some(key) = key_opt else {
             let mut fallback = [0u8; SCID_LEN];
             let _ = self.rng.fill(&mut fallback);
@@ -241,7 +241,7 @@ impl AsyncUdpSocket for EnvelopeUdpSocket {
         let Some(edge_addr) = self.lookup_edge(transmit.destination) else {
             return Ok(());
         };
-        let Some(key) = self.key.read().ok().and_then(|g| g.clone()) else {
+        let Some(key) = self.key.read().ok().and_then(|g| g.first().cloned()) else {
             return Ok(());
         };
         let wrapped = wrap_envelope(transmit.destination, &key, now_secs(), transmit.contents);
@@ -270,11 +270,15 @@ impl AsyncUdpSocket for EnvelopeUdpSocket {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(edge_addr)) => {
                     let received = rbuf.filled();
-                    let key_opt = self.key.read().ok().and_then(|g| g.clone());
-                    let Some(key) = key_opt else {
+                    let keys = self.key.read().ok().map(|g| g.clone()).unwrap_or_default();
+                    if keys.is_empty() {
                         continue;
-                    };
-                    let Some((client, payload)) = unwrap_envelope(received, &key, now_secs()) else {
+                    }
+                    let now = now_secs();
+                    let Some((client, payload)) = keys
+                        .iter()
+                        .find_map(|k| unwrap_envelope(received, k, now))
+                    else {
                         continue;
                     };
                     if payload.len() > bufs[0].len() {
@@ -337,9 +341,9 @@ async fn reload_h3_loop(
         let kstamp = file_stamp(&key_path);
         if key_loaded != Some(kstamp) {
             key_loaded = Some(kstamp);
-            if let Some(k) = public::read_key(&key_path) {
+            if let Some(k) = public::read_keys(&key_path) {
                 if let Ok(mut guard) = shared_key.write() {
-                    *guard = Some(k);
+                    *guard = k;
                 }
             }
         }
@@ -556,7 +560,7 @@ pub async fn serve(
         }
     };
 
-    let shared_key: SharedKey = Arc::new(RwLock::new(public::read_key(&key_path)));
+    let shared_key: SharedKey = Arc::new(RwLock::new(public::read_keys(&key_path).unwrap_or_default()));
     let initial_server_cfg = std::fs::read(&certificates)
         .ok()
         .and_then(|bytes| build_quinn_server_config(&bytes).ok());

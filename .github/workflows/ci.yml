@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Rust & Console Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake
+      - name: Cargo workspace tests (incl. version-skew wire tests)
+        run: cargo test --workspace
+      - name: Console UI tests
+        run: node --test crates/fyrtal-core/ui/tests/
+      - name: Install script syntax & dry-run checks
+        run: |
+          bash -n install/*.sh dev/try-skew.sh
+          install/firewall.sh --role host --edge --pod-prefix 2001:db8:1:2::/64 --dry-run >/dev/null
+          install/firewall.sh --role control --console --acme-dns-port 5353 --dry-run >/dev/null
+          install/edge-ha.sh --interface eth0 --vip 203.0.113.10/32 --role master --dry-run >/dev/null
+
+  version-skew:
+    name: Rolling Upgrade Version-Skew E2E
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Run old-agent vs HEAD-control skew test
+        run: dev/try-skew.sh

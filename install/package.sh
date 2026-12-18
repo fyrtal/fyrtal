@@ -34,7 +34,7 @@ docker run --rm --platform "linux/$arch" \
     && cp fyrtal-control fyrtal-cloud fyrtal-agent fyrtal-supervisor fyrtal-dbtool fyrtal-edge fyrtal-wasm /out/ \
     && cp fyrtal /out/cli/fyrtal-linux-$arch"
 
-cp "$root"/install/common.sh "$root"/install/control.sh "$root"/install/host.sh "$root"/install/upgrade.sh "$stage/"
+cp "$root"/install/common.sh "$root"/install/control.sh "$root"/install/host.sh "$root"/install/edge.sh "$root"/install/edge-ha.sh "$root"/install/firewall.sh "$root"/install/upgrade.sh "$stage/"
 cp "$root/INSTALL.md" "$stage/"
 chmod 0755 "$stage"/*.sh
 tar -C "$work" -czf "$work/$name.tar.gz" "$name"

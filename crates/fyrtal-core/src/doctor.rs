@@ -195,7 +195,12 @@ pub fn diagnose(input: &DoctorInput<'_>) -> DoctorReport {
         }
     }
     if let Some(logs) = &app.spec.logs {
-        used_targets.insert(logs.loki.as_str());
+        if let Some(loki) = &logs.loki {
+            used_targets.insert(loki.as_str());
+        }
+        if let Some(vlogs) = &logs.victoria_logs {
+            used_targets.insert(vlogs.as_str());
+        }
     }
 
     // Group pod observations by service.

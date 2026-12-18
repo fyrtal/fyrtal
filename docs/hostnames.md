@@ -34,7 +34,17 @@ A hostname that is live elsewhere keeps working there until its DNS record chang
 2. Add `host:` and apply. Nothing changes for visitors yet.
 3. Change the DNS record. Visitors move over as their resolvers pick up the change; lower the record's lifetime beforehand if you want that to be quick.
 
-The certificate can only be issued once DNS points here, so for a short time after the switch a visitor may see a certificate warning. The console shows the state of the certificate.
+The certificate can be issued **before** switching live DNS when your installation has ACME DNS-01 enabled (`FYRTAL_ACME_DNS_ZONE`): add the `_acme-challenge.<hostname>` CNAME record shown in the console, wait for the certificate to issue with zero downtime, and then switch your main DNS record. Without DNS-01, HTTP-01 issues the certificate once DNS points here (causing a brief warning during cutover).
+
+## Wildcard hostnames
+
+When ACME DNS-01 is enabled, a service can declare a single-label wildcard hostname:
+
+```yaml
+    host: "*.example.com"
+```
+
+Create the `_acme-challenge.example.com` CNAME record shown in the console so Fyrtal can answer DNS-01 challenges automatically. Wildcard routes match any single subdomain (such as `app.example.com`), while exact hostnames take precedence.
 
 ## What a hostname gets you
 
@@ -45,6 +55,5 @@ The certificate can only be issued once DNS points here, so for a short time aft
 
 ## What it does not
 
-- **One hostname leads to one service.** There is no routing by path.
 - **No other ports and no plain TCP.** A database is never public.
-- **No wildcard hostnames** of your own.
+- **No multi-level wildcards** (only single-label `*.example.com`, which requires ACME DNS-01).

@@ -55,8 +55,8 @@ pub struct AppState {
     pub s3_region: Arc<str>,
     /// The name customers point their own hostnames at: the edge's address in DNS.
     pub edge_hostname: Option<Arc<str>>,
-    /// The key edges sign with what they tell pods about a client, in hexadecimal.
-    pub edge_key: Arc<str>,
+    /// Active edge signing key ring (current + optional previous key during rotation overlap).
+    pub edge_keys: Arc<std::sync::RwLock<crate::db::EdgeKeyRing>>,
     /// Where the command line's binaries are, to hand out to pipelines.
     pub cli_dir: Option<Arc<std::path::Path>>,
     /// Public hostname of the console, when it is served over HTTPS.
@@ -642,7 +642,14 @@ fn plan_notes(app: &Application, placed: &deploy::Placement) -> Vec<String> {
         notes.push(format!("https://{hostname} leads to the project once its certificate is issued"));
     }
     if let Some(logs) = &app.spec.logs {
-        notes.push(format!("the logs of every pod are also sent to service {}, as Loki takes them; no pod is replaced for that", logs.loki));
+        if let Some(loki) = &logs.loki {
+            notes.push(format!("the logs of every pod are also sent to service {loki}, as Loki takes them; no pod is replaced for that"));
+        } else if let Some(vlogs) = &logs.victoria_logs {
+            notes.push(format!("the logs of every pod are also sent to service {vlogs}, as VictoriaLogs takes them; no pod is replaced for that"));
+        } else if let Some(url) = &logs.url {
+            let fmt = logs.format.unwrap_or_default().as_str();
+            notes.push(format!("the logs of every pod are shipped externally to {url} ({fmt}); no pod is replaced for that"));
+        }
     }
     notes
 }

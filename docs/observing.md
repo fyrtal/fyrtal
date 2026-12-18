@@ -88,7 +88,33 @@ spec:
 - While Loki is away, lines wait and are sent when it is back.
 - Grafana reaches Loki at `http://localhost:3100`, because it `uses` it.
 
-**Loki here keeps logs only as long as its pod lives,** because a service has no volume. To keep them, configure Loki to store its data in object storage outside the platform. Grafana's own settings are lost the same way; set what you can through its environment variables.
+**Loki here keeps logs only as long as its pod lives,** unless you attach a `volume` to it or configure Loki to store its data in object storage outside the platform. Grafana's own settings are lost the same way; set what you can through its environment variables.
+
+## Logs to your own VictoriaLogs
+
+Name a service of the project that runs [VictoriaLogs](https://docs.victoriametrics.com/victorialogs/), and the lines of every pod are streamed to its `/insert/jsonline` endpoint over the project mesh:
+
+```yaml
+spec:
+  logs:
+    victoriaLogs: vlogs
+  services:
+    vlogs:
+      image: docker.io/victoriametrics/victoria-logs:v1.15.0
+      port: 9428
+      public: true
+      volume:
+        mount: /victoria-logs-data
+        size: 10Gi
+      resources:
+        cpu: 0.25
+        memory: 256Mi
+```
+
+- Every line is sent as a JSON object with `_time`, `_msg`, and stream fields `project`, `environment`, `service`, `pod`, and `stream` (set via `VL-Stream-Fields` and `_stream_fields`).
+- VictoriaLogs includes a built-in web UI at `/select/vmui`, so you can query logs without deploying Grafana.
+- Switching it on or off restarts nothing, and lines buffer on disk while the service is away.
+- To ship to an external VictoriaLogs instance instead, use `spec.logs.url` (pointing at `/insert/jsonline`) with `format: victorialogs` and an optional `tokenSecret`.
 
 ## Metrics for Prometheus
 

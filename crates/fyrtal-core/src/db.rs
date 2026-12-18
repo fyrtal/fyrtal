@@ -674,6 +674,106 @@ pub async fn bootstrap(pool: &PgPool, bootstrap_token: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// Active edge signing key ring: `current` signs new PROXYv2 headers and QUIC
+/// envelopes; `previous` (when present after a rotation) remains accepted for
+/// verification during the overlap window so zero in-flight connections break.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeKeyRing {
+    pub current: String,
+    pub previous: Option<String>,
+    pub rotated_at: i64,
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Loads the active edge key ring, creating the initial key on first use.
+pub async fn edge_keys(pool: &PgPool, master: &fyrtal_seal::Key) -> Result<EdgeKeyRing> {
+    let current = edge_key(pool, master).await?;
+    let previous = match sqlx::query("SELECT value FROM platform WHERE key = 'edge_key_prev'")
+        .fetch_optional(pool)
+        .await?
+        .map(|r| r.get::<String, _>(0))
+    {
+        Some(sealed) => Some(String::from_utf8(master.open(&sealed, "edge-key")?)?),
+        None => None,
+    };
+    let rotated_at = match sqlx::query("SELECT value FROM platform WHERE key = 'edge_key_rotated_at'")
+        .fetch_optional(pool)
+        .await?
+        .and_then(|r| r.get::<String, _>(0).parse::<i64>().ok())
+    {
+        Some(ts) => ts,
+        None => {
+            let now = now_unix_secs();
+            sqlx::query("INSERT INTO platform (key, value) VALUES ('edge_key_rotated_at', $1) ON CONFLICT (key) DO NOTHING")
+                .bind(now.to_string())
+                .execute(pool)
+                .await?;
+            now
+        }
+    };
+    Ok(EdgeKeyRing { current, previous, rotated_at })
+}
+
+/// Rotates the installation's edge signing key atomically: moves `current` to
+/// `previous`, generates a fresh 32-byte key as `current`, records the rotation
+/// timestamp, and bumps `edge_generation` so every host picks up both keys.
+pub async fn rotate_edge_key(pool: &PgPool, master: &fyrtal_seal::Key) -> Result<EdgeKeyRing> {
+    let new_key = fyrtal_seal::Key::generate()?.to_hex();
+    let new_sealed = master.seal(new_key.as_bytes(), "edge-key")?;
+    let now = now_unix_secs();
+
+    let mut tx = pool.begin().await?;
+    let old_sealed: Option<String> = sqlx::query("SELECT value FROM platform WHERE key = 'edge_key' FOR UPDATE")
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|r| r.get::<String, _>(0));
+
+    let previous = match old_sealed {
+        Some(ref sealed) => {
+            sqlx::query(
+                "INSERT INTO platform (key, value) VALUES ('edge_key_prev', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(sealed)
+            .execute(&mut *tx)
+            .await?;
+            Some(String::from_utf8(master.open(sealed, "edge-key")?)?)
+        }
+        None => None,
+    };
+
+    sqlx::query(
+        "INSERT INTO platform (key, value) VALUES ('edge_key', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(&new_sealed)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO platform (key, value) VALUES ('edge_key_rotated_at', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(now.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    bump_edge(&mut tx).await?;
+    tx.commit().await?;
+
+    Ok(EdgeKeyRing {
+        current: new_key,
+        previous,
+        rotated_at: now,
+    })
+}
+
 /// The key with which edges sign what they tell pods about a client, as
 /// hexadecimal. Made on first use and kept sealed with the master key.
 pub async fn edge_key(pool: &PgPool, master: &fyrtal_seal::Key) -> Result<String> {

@@ -35,6 +35,12 @@ Usage: host.sh --control-url URL --ca-file FILE --enroll-token TOKEN
   --no-edge             Do not take public traffic on this host.
   --wasm                Install and enable the fyrtal-wasm serverless function
                         runtime on this host (<pod-prefix>::f000:1).
+  --firewall            Configure an opt-in nftables host firewall baseline
+                        (ports 80/443 TCP+UDP, SSH, inter-host pod /64s).
+  --ssh-port PORT       SSH port to allow with --firewall. Default: 22.
+  --ssh-from CIDRS      Comma-separated CIDRs allowed to reach SSH (--firewall).
+  --peer-prefix CIDRS   Comma-separated peer host IPv6 CIDRs allowed to reach
+                        pod ports 7443/8443 (--firewall).
   --agent-arg ARG       One more argument for the agent, such as
                         --unlimited-volumes on a development machine. Repeat
                         for several.
@@ -43,6 +49,7 @@ END
 
 control="" ca="" token="" zone="" prefix="" device="" pool_dir="" no_volumes=0
 name="" deny="" dns="" runtime="podman" with_edge=1 with_wasm=0 extra=""
+with_firewall=0 ssh_port="22" ssh_from="" peer_prefix=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --control-url) [ $# -ge 2 ] || die "$1 needs a value"; control="$2"; shift 2 ;;
@@ -59,6 +66,10 @@ while [ $# -gt 0 ]; do
     --runtime) [ $# -ge 2 ] || die "$1 needs a value"; runtime="$2"; shift 2 ;;
     --no-edge) with_edge=0; shift ;;
     --wasm) with_wasm=1; shift ;;
+    --firewall) with_firewall=1; shift ;;
+    --ssh-port) [ $# -ge 2 ] || die "$1 needs a value"; ssh_port="$2"; shift 2 ;;
+    --ssh-from) [ $# -ge 2 ] || die "$1 needs a value"; ssh_from="$2"; shift 2 ;;
+    --peer-prefix) [ $# -ge 2 ] || die "$1 needs a value"; peer_prefix="$2"; shift 2 ;;
     --agent-arg) [ $# -ge 2 ] || die "$1 needs a value"; extra="$extra $2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
@@ -306,6 +317,14 @@ fi
 if [ "$with_wasm" = 1 ]; then
   systemctl enable fyrtal-wasm >/dev/null 2>&1
   systemctl restart fyrtal-wasm
+fi
+
+if [ "$with_firewall" = 1 ]; then
+  fw_args=(--role host --ssh-port "$ssh_port" --pod-prefix "$prefix")
+  [ "$with_edge" = 1 ] && fw_args+=(--edge)
+  [ -n "$ssh_from" ] && fw_args+=(--ssh-from "$ssh_from")
+  [ -n "$peer_prefix" ] && fw_args+=(--peer-prefix "$peer_prefix")
+  bash "$here/firewall.sh" "${fw_args[@]}"
 fi
 
 registered() { [ -s /var/lib/fyrtal/host-identity.pem ] || journalctl -u fyrtal-agent -t fyrtal-agent -n 200 --no-pager 2>/dev/null | grep -q "registered as host"; }

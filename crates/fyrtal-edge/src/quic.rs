@@ -655,8 +655,11 @@ pub async fn serve_quic_shared(
                 };
 
                 // 1. Fast path: stateless 20-byte Fyrtal SCID (Handshake / 1-RTT / migration).
+                // Try current key first, then previous key during rotation overlap.
                 if let Some(dcid) = peek_dcid(pkt) {
-                    if let Some(pod_ip) = decode_scid(dcid, key) {
+                    let decoded_ip = decode_scid(dcid, key)
+                        .or_else(|| table.previous_key().and_then(|prev| decode_scid(dcid, prev)));
+                    if let Some(pod_ip) = decoded_ip {
                         if let Some(backend) = table.backend_for_ip(pod_ip) {
                             let wrapped = wrap_envelope(client, key, now_secs(), pkt);
                             if backend_sock.send_to(&wrapped, backend).await.is_ok() {
@@ -712,7 +715,10 @@ pub async fn serve_quic_shared(
                 let Some(key) = table.key() else {
                     continue;
                 };
-                if let Some((client, payload)) = unwrap_envelope(&back_buf[..n], key, now_secs()) {
+                let now = now_secs();
+                let unwrapped = unwrap_envelope(&back_buf[..n], key, now)
+                    .or_else(|| table.previous_key().and_then(|prev| unwrap_envelope(&back_buf[..n], prev, now)));
+                if let Some((client, payload)) = unwrapped {
                     let target = match (is_v6, client) {
                         (true, SocketAddr::V4(v4)) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
                         _ => client,
@@ -739,7 +745,10 @@ pub async fn serve_quic_shared(
             Ok(Ok((n, _))) => {
                 let table = routes.current();
                 if let Some(key) = table.key() {
-                    if let Some((client, payload)) = unwrap_envelope(&back_buf[..n], key, now_secs()) {
+                    let now = now_secs();
+                    let unwrapped = unwrap_envelope(&back_buf[..n], key, now)
+                        .or_else(|| table.previous_key().and_then(|prev| unwrap_envelope(&back_buf[..n], prev, now)));
+                    if let Some((client, payload)) = unwrapped {
                         let target = match (is_v6, client) {
                             (true, SocketAddr::V4(v4)) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
                             _ => client,

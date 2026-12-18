@@ -94,8 +94,67 @@ pub async fn edge_table(state: &AppState) -> ApiResult<Value> {
         .iter()
         .map(|r| (r.get("token"), json!(r.get::<String, _>("key_authorization"))))
         .collect();
-    // The key goes to every host with the table: edges sign with it, pods check with it.
-    Ok(json!({ "routes": routes, "challenges": challenges, "key": state.edge_key.as_ref() }))
+    // Always read the latest key ring from DB (cheap 3-row lookup on edge_generation bumps)
+    // so multi-replica control planes stay consistent right after a rotation.
+    let ring = match db::edge_keys(&state.pool, &state.master).await {
+        Ok(fresh) => {
+            if let Ok(mut guard) = state.edge_keys.write() {
+                *guard = fresh.clone();
+            }
+            fresh
+        }
+        Err(_) => state
+            .edge_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    };
+    // The key goes to every host with the table: edges sign with `key`, pods verify
+    // against both `key` and `previous_key` during rotation overlap.
+    let mut out = json!({
+        "routes": routes,
+        "challenges": challenges,
+        "key": ring.current,
+    });
+    if let Some(prev) = ring.previous {
+        out["previous_key"] = json!(prev);
+    }
+    Ok(out)
+}
+
+/// Periodically rotates the installation's `edge.key` on the leader control plane.
+/// Each rotation promotes the previous key into `previous_key` and bumps `edge_generation`
+/// so edges and pods accept both keys seamlessly with zero dropped connections.
+pub async fn run_edge_key_rotator(state: AppState, interval: Duration) {
+    let check_every = interval.min(Duration::from_secs(60)).max(Duration::from_secs(5));
+    let interval_secs = interval.as_secs() as i64;
+    loop {
+        tokio::time::sleep(check_every).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let due = match db::edge_keys(&state.pool, &state.master).await {
+            Ok(ring) => now.saturating_sub(ring.rotated_at) >= interval_secs,
+            Err(e) => {
+                eprintln!("fyrtal-control: edge key check failed: {e:#}");
+                continue;
+            }
+        };
+        if !due {
+            continue;
+        }
+        match db::rotate_edge_key(&state.pool, &state.master).await {
+            Ok(ring) => {
+                if let Ok(mut guard) = state.edge_keys.write() {
+                    *guard = ring;
+                }
+                state.changed.notify_waiters();
+                eprintln!("fyrtal-control: rotated edge signing key (dual-key overlap active)");
+            }
+            Err(e) => eprintln!("fyrtal-control: edge key rotation failed: {e:#}"),
+        }
+    }
 }
 
 /// This installation's own certificate authority for public names.

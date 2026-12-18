@@ -141,6 +141,11 @@ enum Command {
         #[command(subcommand)]
         action: GitopsCommand,
     },
+    /// Manage ephemeral preview environments (PR/branch deploys with optional CoW DB clone)
+    Preview {
+        #[command(subcommand)]
+        action: PreviewCommand,
+    },
     /// Run Fyrtal Doctor on a project: health score, reliability checks, security hygiene, and cost right-sizing
     Doctor {
         project: String,
@@ -253,6 +258,45 @@ enum DbCommand {
         /// Give up waiting after this many seconds
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum PreviewCommand {
+    /// Create or update an ephemeral preview environment from a spec
+    Up {
+        #[command(flatten)]
+        spec: SpecArgs,
+        /// Short preview identifier (e.g. `pr-42` or branch slug)
+        #[arg(long)]
+        slug: String,
+        /// Optional `<source_project>:<database>` to copy-on-write clone before deploying
+        #[arg(long)]
+        clone_db: Option<String>,
+        /// Return as soon as the preview deploy has started
+        #[arg(long)]
+        no_wait: bool,
+        /// Give up waiting after this many seconds
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+    /// Tear down an ephemeral preview environment and its volumes
+    Down {
+        /// Spec file (used with `--slug` to derive the preview project name)
+        #[arg(short, long, default_value = "fyrtal.yaml")]
+        file: PathBuf,
+        /// Preview slug used when creating the preview (e.g. `pr-42`)
+        #[arg(long)]
+        slug: Option<String>,
+        /// Explicit preview project name (alternative to `--file` + `--slug`)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// List active preview environments
+    List {
+        /// Optional base project name filter (matches `<base>-*`)
+        #[arg(long)]
+        base: Option<String>,
     },
 }
 
@@ -1327,6 +1371,117 @@ async fn run(cli: Cli) -> Result<bool> {
                     }
                 } else if *dry_run && answer["in_sync"] == json!(false) {
                     println!("  drift detected (re-run without --dry-run to apply)");
+                }
+                Ok(true)
+            }
+        },
+        Command::Preview { action } => match action {
+            PreviewCommand::Up { spec, slug, clone_db, no_wait, timeout } => {
+                let api = Api::new(&cli)?;
+                let (_, raw_yaml) = load_spec(spec)?;
+                let base_app = Application::parse(&raw_yaml)
+                    .map_err(|e| anyhow!("invalid spec:\n  {}", e.0.join("\n  ")))?;
+                let preview_app = base_app
+                    .for_preview(slug)
+                    .map_err(|e| anyhow!("cannot build preview spec: {e}"))?;
+                let preview_name = preview_app.name().to_string();
+                let preview_env = preview_app.spec.environment.clone();
+                let preview_yaml = preview_app
+                    .to_yaml()
+                    .map_err(|e| anyhow!("{e}"))?;
+
+                if let Some(src) = clone_db {
+                    let (src_project, src_db) = src
+                        .split_once(':')
+                        .ok_or_else(|| anyhow!("--clone-db must be <source_project>:<database>"))?;
+                    println!("Cloning database {src_project}/{src_db} into preview {preview_name} ({preview_env})...");
+                    let clone_body = json!({
+                        "target_project": preview_name,
+                        "target_database": src_db,
+                        "environment": preview_env,
+                    });
+                    let _ = api
+                        .call(
+                            reqwest::Method::POST,
+                            &format!(
+                                "/v1/projects/{}/databases/{}/clone",
+                                encode_segment(src_project),
+                                encode_segment(src_db)
+                            ),
+                            Some(("application/json", clone_body.to_string())),
+                        )
+                        .await?;
+                }
+
+                println!("Deploying preview {preview_name} ({preview_env})...");
+                let answer = api
+                    .call(
+                        reqwest::Method::POST,
+                        &format!("/v1/projects/{}/apply", encode_segment(&preview_name)),
+                        Some(("text/yaml", preview_yaml)),
+                    )
+                    .await?;
+                if answer["changed"] == json!(false) {
+                    println!("Preview {preview_name} is already up to date.");
+                    let state = api.get(&format!("/v1/projects/{}", encode_segment(&preview_name))).await?;
+                    for h in state["hostnames"].as_array().into_iter().flatten().filter_map(|h| h["hostname"].as_str()) {
+                        println!("https://{h}");
+                    }
+                    return Ok(true);
+                }
+                if *no_wait {
+                    println!("Preview deploy started (revision {}).", answer["revision"]);
+                    return Ok(true);
+                }
+                follow(&api, &preview_name, answer["revision"].as_i64(), Duration::from_secs(*timeout)).await
+            }
+            PreviewCommand::Down { file, slug, project } => {
+                let api = Api::new(&cli)?;
+                let target = match (project, slug) {
+                    (Some(p), _) => p.clone(),
+                    (None, Some(s)) => {
+                        let raw = std::fs::read_to_string(file)
+                            .with_context(|| format!("reading {}", file.display()))?;
+                        let base = Application::parse(&raw)
+                            .map_err(|e| anyhow!("invalid spec:\n  {}", e.0.join("\n  ")))?;
+                        base.for_preview(s)
+                            .map_err(|e| anyhow!("{e}"))?
+                            .name()
+                            .to_string()
+                    }
+                    (None, None) => bail!("give either --project <name> or --slug <slug>"),
+                };
+                let _ = api
+                    .call(
+                        reqwest::Method::DELETE,
+                        &format!("/v1/projects/{}", encode_segment(&target)),
+                        None,
+                    )
+                    .await?;
+                println!("Deleted preview environment {target}.");
+                Ok(true)
+            }
+            PreviewCommand::List { base } => {
+                let api = Api::new(&cli)?;
+                let list = api.get("/v1/projects").await?;
+                let prefix = base.as_deref().map(|b| format!("{b}-"));
+                let mut found = 0usize;
+                for p in list["projects"].as_array().into_iter().flatten() {
+                    let name = p["name"].as_str().unwrap_or_default();
+                    let env = p["environment"].as_str().unwrap_or_default();
+                    if !env.starts_with("preview-") {
+                        continue;
+                    }
+                    if let Some(ref pfx) = prefix {
+                        if !name.starts_with(pfx) {
+                            continue;
+                        }
+                    }
+                    println!("{name}\t{env}\trev {}", p["revision"]);
+                    found += 1;
+                }
+                if found == 0 {
+                    println!("No active preview environments.");
                 }
                 Ok(true)
             }

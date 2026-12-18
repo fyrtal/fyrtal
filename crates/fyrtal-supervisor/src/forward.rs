@@ -29,7 +29,7 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::logs::{note, Log};
-use crate::mesh::{current, Live, Loki, Shared, Tunnels};
+use crate::mesh::{current, ExternalLogs, Live, Loki, Shared, Tunnels};
 
 /// The most lines and bytes sent in one request.
 const BATCH_LINES: usize = 1000;
@@ -44,6 +44,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 /// lines are sent on like any others once sending works again.
 const SAY_AT_MOST_EVERY: Duration = Duration::from_secs(60);
 const PUSH_PATH: &str = "/loki/api/v1/push";
+const VICTORIALOGS_PUSH_PATH: &str = "/insert/jsonline?_stream_fields=project,environment,service,pod,stream";
+const VICTORIALOGS_STREAM_FIELDS: &str = "project,environment,service,pod,stream";
 
 /// Lets the supervisor ask for what is left to be sent before the pod's network goes.
 #[derive(Default)]
@@ -206,6 +208,120 @@ fn push_body(labels: &BTreeMap<String, String>, entries: &[Entry]) -> serde_json
     serde_json::json!({ "streams": streams })
 }
 
+/// OpenTelemetry OTLP/HTTP JSON log batch (`resourceLogs`).
+fn otlp_body(labels: &BTreeMap<String, String>, entries: &[Entry]) -> serde_json::Value {
+    let resource_attrs: Vec<serde_json::Value> = labels
+        .iter()
+        .map(|(k, v)| {
+            serde_json::json!({
+                "key": k,
+                "value": { "stringValue": v }
+            })
+        })
+        .collect();
+    let records: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "timeUnixNano": format!("{}000000", e.ts),
+                "body": { "stringValue": e.line },
+                "attributes": [
+                    { "key": "stream", "value": { "stringValue": e.stream } }
+                ]
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "resourceLogs": [{
+            "resource": { "attributes": resource_attrs },
+            "scopeLogs": [{
+                "scope": { "name": "fyrtal" },
+                "logRecords": records
+            }]
+        }]
+    })
+}
+
+/// Generic JSON webhook log batch (`{"labels": {...}, "entries": [...]}`).
+fn json_body(labels: &BTreeMap<String, String>, entries: &[Entry]) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| serde_json::json!({ "ts": e.ts, "stream": e.stream, "line": e.line }))
+        .collect();
+    serde_json::json!({ "labels": labels, "entries": items })
+}
+
+/// VictoriaLogs JSON line stream (`/insert/jsonline`, one JSON object per line).
+/// Uses VictoriaLogs's default `_time` (epoch ms) and `_msg` fields so external
+/// endpoints need no extra query parameters beyond the URL.
+fn victoria_logs_body(labels: &BTreeMap<String, String>, entries: &[Entry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let mut obj = serde_json::Map::with_capacity(labels.len() + 3);
+        for (k, v) in labels {
+            obj.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        obj.insert("stream".to_string(), serde_json::Value::String(entry.stream.clone()));
+        obj.insert("_time".to_string(), serde_json::Value::from(entry.ts));
+        obj.insert("_msg".to_string(), serde_json::Value::String(entry.line.clone()));
+        if serde_json::to_writer(&mut out, &serde_json::Value::Object(obj)).is_ok() {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+fn external_body(to: &ExternalLogs, entries: &[Entry]) -> serde_json::Value {
+    match to.format.as_str() {
+        "otlp" => otlp_body(&to.labels, entries),
+        "json" => json_body(&to.labels, entries),
+        _ => push_body(&to.labels, entries),
+    }
+}
+
+async fn push_external(client: &reqwest::Client, to: &ExternalLogs, entries: &[Entry]) -> Sent {
+    let is_vlogs = to.format == "victorialogs";
+    let (body, content_type) = if is_vlogs {
+        (victoria_logs_body(&to.labels, entries), "application/stream+json")
+    } else {
+        (serde_json::to_vec(&external_body(to, entries)).unwrap_or_default(), "application/json")
+    };
+    let mut req = client
+        .post(&to.url)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    if is_vlogs {
+        req = req.header("VL-Stream-Fields", VICTORIALOGS_STREAM_FIELDS);
+    }
+    if let Some(token) = to.token.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(header) = to.token_header.as_deref().filter(|h| !h.is_empty()) {
+            req = req.header(header, token);
+        } else if token.starts_with("Bearer ") || token.starts_with("Basic ") {
+            req = req.header(reqwest::header::AUTHORIZATION, token);
+        } else {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+    }
+    let answer = match timeout(ANSWER_TIMEOUT, req.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => return Sent::Failed(format!("{}: {e}", to.url)),
+        Err(_) => return Sent::Failed(format!("{}: no answer within {} seconds", to.url, ANSWER_TIMEOUT.as_secs())),
+    };
+    let status = answer.status();
+    let said = timeout(ANSWER_TIMEOUT, answer.bytes())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let said = String::from_utf8_lossy(&said[..said.len().min(200)]).trim().to_string();
+    match status {
+        s if s.is_success() => Sent::Taken,
+        reqwest::StatusCode::TOO_MANY_REQUESTS => Sent::Failed(format!("it answered {status}: {said}")),
+        s if s.is_client_error() => Sent::Refused(format!("it answered {status}: {said}")),
+        _ => Sent::Failed(format!("it answered {status}: {said}")),
+    }
+}
+
 /// What became of a batch.
 #[derive(Debug, PartialEq)]
 enum Sent {
@@ -216,13 +332,23 @@ enum Sent {
     Failed(String),
 }
 
-async fn push(to: &Loki, live: &Arc<Live>, tunnels: &Tunnels, body: &Bytes, start: usize) -> Sent {
+#[derive(Clone, Copy)]
+enum InternalSink {
+    Loki,
+    VictoriaLogs,
+}
+
+async fn push(to: &Loki, sink: InternalSink, live: &Arc<Live>, tunnels: &Tunnels, body: &Bytes, start: usize) -> Sent {
     let Ok(server_name) = ServerName::try_from(to.identity.clone()) else {
         return Sent::Failed("its identity is not a valid name".to_string());
     };
     if to.addresses.is_empty() {
         return Sent::Failed("it has no running pods".to_string());
     }
+    let (path, content_type) = match sink {
+        InternalSink::Loki => (PUSH_PATH, "application/json"),
+        InternalSink::VictoriaLogs => (VICTORIALOGS_PUSH_PATH, "application/stream+json"),
+    };
     let n = to.addresses.len();
     let mut last = String::new();
     for i in 0..n {
@@ -242,7 +368,11 @@ async fn push(to: &Loki, live: &Arc<Live>, tunnels: &Tunnels, body: &Bytes, star
             let _ = connection.await;
             drop(counted);
         });
-        let request = Request::post(PUSH_PATH).header(HOST, to.service.as_str()).header(CONTENT_TYPE, "application/json").body(Full::new(body.clone()));
+        let mut builder = Request::post(path).header(HOST, to.service.as_str()).header(CONTENT_TYPE, content_type);
+        if matches!(sink, InternalSink::VictoriaLogs) {
+            builder = builder.header("VL-Stream-Fields", VICTORIALOGS_STREAM_FIELDS);
+        }
+        let request = builder.body(Full::new(body.clone()));
         let Ok(request) = request else {
             return Sent::Failed("the request could not be made".to_string());
         };
@@ -291,6 +421,10 @@ fn remember(path: &Path, position: Position) {
 /// Follows the pod's log and sends it on for as long as the task runs.
 pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log, drain: Arc<Drain>) {
     let tunnels = Tunnels::default();
+    let external_http = reqwest::Client::builder()
+        .timeout(ANSWER_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     // Where the log stood when this supervisor started. A pod that was started
     // with the setting has its first lines sent too: a job may be over before
     // the first certificate is read, and its lines are found again from here.
@@ -308,10 +442,23 @@ pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log,
         let finishing = drain.asked.load(Ordering::SeqCst);
         let live = current(&shared);
         if let (None, Some(live)) = (started_with_it, &live) {
-            started_with_it = Some(live.logs().loki.is_some());
+            started_with_it = Some(live.logs().is_configured());
         }
-        let destination = live.and_then(|live| live.logs().loki.clone().map(|loki| (live, loki)));
-        let Some((live, to)) = destination else {
+        enum Dest {
+            Internal(Arc<Live>, Loki, InternalSink),
+            External(ExternalLogs),
+        }
+        let destination = live.and_then(|live| {
+            let cfg = live.logs();
+            if let Some(loki) = cfg.loki.clone() {
+                Some(Dest::Internal(live, loki, InternalSink::Loki))
+            } else if let Some(vlogs) = cfg.victoria_logs.clone() {
+                Some(Dest::Internal(live, vlogs, InternalSink::VictoriaLogs))
+            } else {
+                cfg.external.clone().map(Dest::External)
+            }
+        });
+        let Some(dest) = destination else {
             // Nowhere to send. What is written meanwhile is not kept for later.
             if reader.take().is_some() {
                 let _ = std::fs::remove_file(&sent_file);
@@ -377,9 +524,21 @@ pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log,
             continue;
         };
 
-        let body = Bytes::from(serde_json::to_vec(&push_body(&to.labels, entries)).unwrap_or_default());
-        let outcome = push(&to, &live, &tunnels, &body, next_replica).await;
-        next_replica = next_replica.wrapping_add(1);
+        let (dest_name, outcome) = match &dest {
+            Dest::Internal(live, to, sink) => {
+                let body = match sink {
+                    InternalSink::Loki => Bytes::from(serde_json::to_vec(&push_body(&to.labels, entries)).unwrap_or_default()),
+                    InternalSink::VictoriaLogs => Bytes::from(victoria_logs_body(&to.labels, entries)),
+                };
+                let res = push(to, *sink, live, &tunnels, &body, next_replica).await;
+                next_replica = next_replica.wrapping_add(1);
+                (to.service.as_str(), res)
+            }
+            Dest::External(to) => {
+                let res = push_external(&external_http, to, entries).await;
+                (to.url.as_str(), res)
+            }
+        };
         let complain = |why: &str, said: &mut Option<Instant>| {
             if said.is_none_or(|at| at.elapsed() >= SAY_AT_MOST_EVERY) {
                 note(&log, "supervisor", &format!("logs: {why}"));
@@ -389,7 +548,7 @@ pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log,
         match outcome {
             Sent::Taken => {
                 if failing {
-                    note(&log, "supervisor", &format!("logs: {} takes them again", to.service));
+                    note(&log, "supervisor", &format!("logs: {dest_name} takes them again"));
                     failing = false;
                     said = None;
                 }
@@ -400,7 +559,7 @@ pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log,
                 pause = FIRST_PAUSE;
             }
             Sent::Refused(why) => {
-                complain(&format!("{} refused {} lines, which are not sent again: {why}", to.service, entries.len()), &mut said);
+                complain(&format!("{dest_name} refused {} lines, which are not sent again: {why}", entries.len()), &mut said);
                 if let Some(position) = after {
                     remember(&sent_file, *position);
                 }
@@ -408,7 +567,7 @@ pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log,
             }
             Sent::Failed(why) => {
                 failing = true;
-                complain(&format!("cannot send to {}; lines wait on disk: {why}", to.service), &mut said);
+                complain(&format!("cannot send to {dest_name}; lines wait on disk: {why}"), &mut said);
                 if finishing {
                     // One try is all there is time for when the pod is going.
                     drain.done.notify_one();
@@ -528,5 +687,39 @@ mod tests {
                 { "stream": { "pod": "web-1a2b", "service": "web", "stream": "stdout" }, "values": [["1700000000123000000", "one"], ["1700000000125000000", "two"]] },
             ] })
         );
+    }
+
+    #[test]
+    fn external_formats_produce_otlp_and_json_payloads() {
+        let labels: BTreeMap<String, String> = [("project".to_string(), "blog".to_string()), ("service".to_string(), "web".to_string())].into();
+        let entries = vec![Entry { ts: 1700000000123, stream: "stdout".into(), line: "hello".into() }];
+
+        let otlp = otlp_body(&labels, &entries);
+        let rec = &otlp["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+        assert_eq!(rec["timeUnixNano"], "1700000000123000000");
+        assert_eq!(rec["body"]["stringValue"], "hello");
+        assert_eq!(rec["attributes"][0]["value"]["stringValue"], "stdout");
+
+        let webhook = json_body(&labels, &entries);
+        assert_eq!(webhook["labels"]["project"], "blog");
+        assert_eq!(webhook["entries"][0]["line"], "hello");
+
+        let vl_bytes = victoria_logs_body(
+            &labels,
+            &[
+                Entry { ts: 1700000000123, stream: "stdout".into(), line: "hello".into() },
+                Entry { ts: 1700000000124, stream: "stderr".into(), line: "oops".into() },
+            ],
+        );
+        let vl_text = String::from_utf8(vl_bytes).unwrap();
+        let vl_lines: Vec<serde_json::Value> = vl_text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(vl_lines.len(), 2);
+        assert_eq!(vl_lines[0]["_time"], 1700000000123u64);
+        assert_eq!(vl_lines[0]["_msg"], "hello");
+        assert_eq!(vl_lines[0]["stream"], "stdout");
+        assert_eq!(vl_lines[0]["project"], "blog");
+        assert_eq!(vl_lines[0]["service"], "web");
+        assert_eq!(vl_lines[1]["_msg"], "oops");
+        assert_eq!(vl_lines[1]["stream"], "stderr");
     }
 }

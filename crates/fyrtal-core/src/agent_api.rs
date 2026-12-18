@@ -402,12 +402,32 @@ async fn wanted(state: &AppState, host: Uuid, generation: i64) -> ApiResult<Valu
         logs.insert(
             id.clone(),
             match logs_to.get(&project) {
-                Some(to) => json!({ "loki": {
-                    "service": to.service,
-                    "identity": to.identity,
-                    "addresses": serving.get(&(project, to.service.clone())).cloned().unwrap_or_default(),
-                    "labels": { "project": to.project, "environment": to.environment, "service": service, "pod": id },
-                } }),
+                Some(to) => {
+                    let labels = json!({ "project": to.project, "environment": to.environment, "service": service, "pod": id });
+                    match &to.dest {
+                        LogDest::Internal { service: target, identity, kind } => {
+                            let sink = json!({
+                                "service": target,
+                                "identity": identity,
+                                "addresses": serving.get(&(project, target.clone())).cloned().unwrap_or_default(),
+                                "labels": labels,
+                            });
+                            let mut obj = serde_json::Map::new();
+                            obj.insert((*kind).to_string(), sink);
+                            Value::Object(obj)
+                        }
+                        LogDest::External { url, format, token_secret, token_header } => {
+                            let token = token_secret.as_deref().and_then(|name| values.set.get(name)).cloned();
+                            json!({ "external": {
+                                "url": url,
+                                "format": format,
+                                "token": token,
+                                "token_header": token_header,
+                                "labels": labels,
+                            } })
+                        }
+                    }
+                }
                 None => json!({}),
             },
         );
@@ -418,7 +438,10 @@ async fn wanted(state: &AppState, host: Uuid, generation: i64) -> ApiResult<Valu
         // `uses` or route to it, and every pod of the project when it takes the project's logs.
         if !identity.is_empty() {
             let of_project = callers.get(&project);
-            let takes_logs = logs_to.get(&project).is_some_and(|to| to.identity == identity);
+            let takes_logs = logs_to.get(&project).is_some_and(|to| match &to.dest {
+                LogDest::Internal { identity: target_id, .. } => target_id == identity,
+                LogDest::External { .. } => false,
+            });
             let allowed: Vec<&String> = match of_project {
                 Some(c) if takes_logs => c.everyone.iter().collect(),
                 Some(c) => c.of.get(identity).into_iter().flatten().collect(),
@@ -632,11 +655,23 @@ pub(crate) async fn serving(
         .collect())
 }
 
+enum LogDest {
+    Internal {
+        service: String,
+        identity: String,
+        kind: &'static str,
+    },
+    External {
+        url: String,
+        format: String,
+        token_secret: Option<String>,
+        token_header: Option<String>,
+    },
+}
+
 /// Where a project's logs go.
 struct ProjectLogs {
-    /// The service that takes them, and the identity its pods present.
-    service: String,
-    identity: String,
+    dest: LogDest,
     project: String,
     environment: String,
 }
@@ -656,11 +691,32 @@ async fn logs_of(state: &AppState, projects: &[Uuid]) -> ApiResult<BTreeMap<Uuid
         // A spec that was stored has parsed before.
         let Ok(app) = fyrtal_spec::app::Application::parse(&r.get::<String, _>("spec")) else { continue };
         let Some(to) = &app.spec.logs else { continue };
+        let dest = if let Some(loki) = &to.loki {
+            LogDest::Internal {
+                service: loki.clone(),
+                identity: fyrtal_pki::service_identity(&project.simple().to_string(), &app.spec.environment, loki),
+                kind: "loki",
+            }
+        } else if let Some(vlogs) = &to.victoria_logs {
+            LogDest::Internal {
+                service: vlogs.clone(),
+                identity: fyrtal_pki::service_identity(&project.simple().to_string(), &app.spec.environment, vlogs),
+                kind: "victoria_logs",
+            }
+        } else if let Some(url) = &to.url {
+            LogDest::External {
+                url: url.clone(),
+                format: to.format.unwrap_or_default().as_str().to_string(),
+                token_secret: to.token_secret.clone(),
+                token_header: to.token_header.clone(),
+            }
+        } else {
+            continue;
+        };
         all.insert(
             project,
             ProjectLogs {
-                service: to.loki.clone(),
-                identity: fyrtal_pki::service_identity(&project.simple().to_string(), &app.spec.environment, &to.loki),
+                dest,
                 project: app.name().to_string(),
                 environment: app.spec.environment.clone(),
             },
@@ -1368,5 +1424,34 @@ mod tests {
         assert_eq!(of("main"), vec![id("api"), id("migrate")], "the web service does not reach the database");
         assert!(of("web").is_empty());
         assert_eq!(callers.everyone.len(), 4);
+    }
+
+    #[test]
+    fn version_skew_accepts_older_agent_register_and_status_payloads() {
+        // Minimal payload an older fyrtal-agent sends (no role, labels, wasm, agent_version, volume_mb).
+        let legacy_register = r#"{
+            "name": "host-old",
+            "zone": "fsn1",
+            "arch": "amd64",
+            "cpu_threads": 4,
+            "memory_mb": 8192,
+            "pod_prefix": "2001:db8:1:2::/64",
+            "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\n-----END CERTIFICATE REQUEST-----"
+        }"#;
+        let reg: RegisterBody = serde_json::from_str(legacy_register).expect("legacy RegisterBody must parse");
+        assert_eq!(reg.role, "compute");
+        assert!(!reg.wasm);
+        assert!(reg.labels.is_empty());
+
+        // Minimal status report from an older agent (omits edge_generation, edge stats, functions, volumes)
+        // plus forward-compat check with unknown future fields.
+        let legacy_status = r#"{
+            "pods": [],
+            "unknown_future_field": { "v": 2 }
+        }"#;
+        let st: StatusBody = serde_json::from_str(legacy_status).expect("legacy/future StatusBody must parse");
+        assert!(st.generation.is_none());
+        assert!(st.edge_generation.is_none());
+        assert!(st.pods.is_empty());
     }
 }

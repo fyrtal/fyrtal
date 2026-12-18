@@ -216,21 +216,27 @@ impl Pods {
 
     /// Stores the certificates of a pod's public hostnames where its supervisor
     /// reads them, or removes the file when the pod has none.
-    /// Gives a pod with a public port the key its edge signs with. Without it
-    /// the pod's supervisor accepts no public connection.
-    pub fn write_edge_key(&self, id: &str, key: Option<&str>) {
+    /// Gives a pod with a public port the key(s) its edge signs with. Without it
+    /// the pod's supervisor accepts no public connection. When `previous` is
+    /// present during key rotation, both keys are written (one per line) so
+    /// in-flight connections signed with the old key remain valid.
+    pub fn write_edge_key(&self, id: &str, key: Option<&str>, previous: Option<&str>) {
         let pod_dir = self.dir.join(id);
         let path = pod_dir.join("edge.key");
         let Some(key) = key else {
             return;
         };
-        if fs::read_to_string(&path).ok().as_deref() == Some(key) {
+        let contents = match previous.filter(|p| !p.is_empty() && *p != key) {
+            Some(prev) => format!("{key}\n{prev}\n"),
+            None => key.to_string(),
+        };
+        if fs::read_to_string(&path).ok().as_deref() == Some(contents.as_str()) {
             return;
         }
         let tmp = pod_dir.join("edge.key.tmp");
         let written = create_private_dir(&pod_dir).and_then(|_| {
             let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            std::io::Write::write_all(&mut file, key.as_bytes())?;
+            std::io::Write::write_all(&mut file, contents.as_bytes())?;
             fs::rename(&tmp, &path)
         });
         if written.is_err() {

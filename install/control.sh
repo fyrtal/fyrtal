@@ -20,16 +20,26 @@ Usage: control.sh --agent-name NAME [options]
                            browsers do not trust. Use it for the first try.
   --acme-directory URL     Another ACME authority.
   --acme-contact ADDRESS   Contact address given to the authority.
+  --acme-dns-zone ZONE     Delegated DNS zone for ACME DNS-01 challenges
+                           (enables zero-downtime domain migration & wildcards).
+  --acme-dns-listen ADDR   Listen address for built-in DNS-01 responder.
+                           Default: 0.0.0.0:5353.
   --apps-domain DOMAIN     Services get <service>-<project>-<org>.DOMAIN.
   --edge-hostname NAME     The DNS name customers point their hostnames at.
   --edition TYPE           standalone (default: orchestrator + UI only) or cloud
                            (adds multi-tenant signup, billing, Mollie, SMTP, SSO, support).
   --signup open|invite     Who may create an account (implies --edition cloud). Default: invite.
   --database-url URL       Use this PostgreSQL instead of installing one here.
+  --firewall               Configure an opt-in nftables host firewall baseline
+                           (SSH, agent port 7001, and console 80/443 if set).
+  --ssh-port PORT          SSH port to allow with --firewall. Default: 22.
+  --ssh-from CIDRS         Comma-separated CIDRs allowed to reach SSH (--firewall).
+  --agent-from CIDRS       Comma-separated CIDRs allowed to reach port 7001 (--firewall).
 END
 }
 
-agent_names=() console="" acme="" contact="" apps="" edge="" edition="standalone" signup="" database=""
+agent_names=() console="" acme="" contact="" acme_dns_zone="" acme_dns_listen="0.0.0.0:5353" apps="" edge="" edition="standalone" signup="" database=""
+with_firewall=0 ssh_port="22" ssh_from="" agent_from=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent-name) [ $# -ge 2 ] || die "$1 needs a value"; agent_names+=("$2"); shift 2 ;;
@@ -38,11 +48,17 @@ while [ $# -gt 0 ]; do
     --letsencrypt-staging) acme=https://acme-staging-v02.api.letsencrypt.org/directory; shift ;;
     --acme-directory) [ $# -ge 2 ] || die "$1 needs a value"; acme="$2"; shift 2 ;;
     --acme-contact) [ $# -ge 2 ] || die "$1 needs a value"; contact="$2"; shift 2 ;;
+    --acme-dns-zone) [ $# -ge 2 ] || die "$1 needs a value"; acme_dns_zone="$2"; shift 2 ;;
+    --acme-dns-listen) [ $# -ge 2 ] || die "$1 needs a value"; acme_dns_listen="$2"; shift 2 ;;
     --apps-domain) [ $# -ge 2 ] || die "$1 needs a value"; apps="$2"; shift 2 ;;
     --edge-hostname) [ $# -ge 2 ] || die "$1 needs a value"; edge="$2"; shift 2 ;;
     --edition) [ $# -ge 2 ] || die "$1 needs a value"; edition="$2"; shift 2 ;;
     --signup) [ $# -ge 2 ] || die "$1 needs a value"; signup="$2"; edition="cloud"; shift 2 ;;
     --database-url) [ $# -ge 2 ] || die "$1 needs a value"; database="$2"; shift 2 ;;
+    --firewall) with_firewall=1; shift ;;
+    --ssh-port) [ $# -ge 2 ] || die "$1 needs a value"; ssh_port="$2"; shift 2 ;;
+    --ssh-from) [ $# -ge 2 ] || die "$1 needs a value"; ssh_from="$2"; shift 2 ;;
+    --agent-from) [ $# -ge 2 ] || die "$1 needs a value"; agent_from="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
@@ -124,6 +140,8 @@ FYRTAL_CONSOLE_LISTEN=[::]:443
 FYRTAL_CONSOLE_HTTP_LISTEN=[::]:80
 }${acme:+FYRTAL_ACME_DIRECTORY=$acme
 }${contact:+FYRTAL_ACME_CONTACT=$contact
+}${acme_dns_zone:+FYRTAL_ACME_DNS_ZONE=$acme_dns_zone
+FYRTAL_ACME_DNS_LISTEN=$acme_dns_listen
 }${apps:+FYRTAL_APPS_DOMAIN=$apps
 }${edge:+FYRTAL_EDGE_HOSTNAME=$edge
 }
@@ -164,6 +182,18 @@ systemctl daemon-reload
 systemctl enable fyrtal-control >/dev/null 2>&1
 systemctl restart fyrtal-control
 wait_for "the control plane did not start" 60 curl -sf -m 3 http://127.0.0.1:7000/healthz
+
+if [ "$with_firewall" = 1 ]; then
+  fw_args=(--role control --ssh-port "$ssh_port")
+  [ -n "$console" ] && fw_args+=(--console)
+  [ -n "$ssh_from" ] && fw_args+=(--ssh-from "$ssh_from")
+  [ -n "$agent_from" ] && fw_args+=(--agent-from "$agent_from")
+  if [ -n "$acme_dns_zone" ]; then
+    dns_port="${acme_dns_listen##*:}"
+    fw_args+=(--acme-dns-port "$dns_port")
+  fi
+  bash "$here/firewall.sh" "${fw_args[@]}"
+fi
 
 ca=/etc/fyrtal/platform-ca.pem
 curl -sf -m 10 http://127.0.0.1:7000/v1/platform-ca -o "$ca"

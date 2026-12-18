@@ -9,7 +9,7 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 - **The last minute may be missing.** The log goes to the bucket when a part of it is full, and at least once a minute.
 - **Redis is not restored from the bucket.** Its dumps are there, but bringing one back is by hand; Redis is put back from its volume's snapshots.
 - **No download of a database dump** from the console. `fyrtal-dbtool` with the bucket's settings and the key fetches and decrypts any backup.
-- **Only databases keep files.** A service's disk is emptied on every restart and deploy. There are no volumes for ordinary services and no object storage. Anything a service must keep belongs in a database or in storage outside.
+- **Services with volumes are pinned to one host.** Ordinary services can attach a persistent btrfs volume (`volume: { mount, size }`), which pins them to `replicas: 0` or `1` on the volume's host. Services without a volume lose their container filesystem on restart or deploy.
 - **PostgreSQL, Redis and SQLite only.** Other stores can run as plain services, without a volume, which means without keeping their data.
 
 ## Availability
@@ -22,7 +22,7 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 
 - **Images are pulled, never built.** Your pipeline builds and pushes; Fyrtal runs the result.
 - **One container per pod, one port per service.** A second process belongs in a second service.
-- **No files mounted into a container.** Configuration reaches an application as environment variables. A file it needs must be in the image, or written by the application at start from a variable.
+- **Config and secret files are size-bounded.** Services can mount read-only `files` (up to 256 KiB per service) and `secretFiles` from `spec.secrets`, but not arbitrary host paths.
 - **No preview environments** per branch or pull request.
 - **The command line exists for Linux only.** On macOS and Windows, use the console or a pipeline.
 - **Jobs may run more than once.** If the machinery restarts in the middle of a run, the job is started again. Write jobs so that a second run does no harm.
@@ -30,18 +30,18 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 ## Network
 
 - **Public traffic is HTTPS on port 443,** WebSockets included. There are no other public ports and no plain TCP or UDP from outside.
-- **Hostnames are routed whole.** One hostname leads to one service. Sending `/api` to one service and `/` to another needs a hostname each, or a service of yours that does the splitting.
+- **Path routing is prefix-based.** `spec.routes` splits a hostname by longest path prefix across services of the same project; regex rewrites and header-based routing are not built.
 - **Pods cannot reach private address ranges.** They reach the internet, and each other only through `uses`.
 
 ## Looking in
 
-- **Logs are kept on the host, for the console to show the latest lines.** There is no search and no long history unless you send them to a Loki of your own, which keeps them only as long as its pod lives.
-- **Nothing is known per request.** Fyrtal passes bytes and does not read them, so there are no status codes, paths or response times from the platform. Your application's own metrics can be scraped.
+- **Logs are kept on the host for the console's recent lines.** For long-term retention or search, ship logs to an in-project Loki (with a persistent `volume`) or an external log endpoint (`spec.logs.url`).
+- **Basic request counts and latency only.** Public listeners track status-code and duration histograms per service, without storing per-request access logs. Your application's own metrics can be scraped.
 - **No choice of which notices you get.** Notices go by email (where the installation sends email) and to any Slack or webhook URL configured under Organization → Alerts, all or none.
 
 ## Access
 
-- **No single sign-on.** People sign in with email and password, with an authenticator app as an optional second step.
+- **SSO is configured per installation.** Google, Microsoft, GitHub (cloud edition) and OIDC (standalone) are supported once configured in `control.env`.
 - **An organization cannot require the second step of its members.**
 
 ## Paying

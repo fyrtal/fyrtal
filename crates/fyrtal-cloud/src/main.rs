@@ -118,6 +118,10 @@ struct Cli {
     #[arg(long, env = "FYRTAL_CLI_DIR")]
     cli_dir: Option<std::path::PathBuf>,
 
+    /// How often to automatically rotate the edge signing key in seconds (0 disables).
+    #[arg(long, env = "FYRTAL_EDGE_KEY_ROTATE_SECS", default_value_t = 86_400)]
+    edge_key_rotate_secs: u64,
+
     /// The DNS name of the edge. Customers point their own hostnames at it,
     /// and the console tells them so. Without it they have to be told by hand.
     #[arg(long, env = "FYRTAL_EDGE_HOSTNAME")]
@@ -264,7 +268,9 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    let edge_key: Arc<str> = Arc::from(db::edge_key(&pool, &master).await.context("loading the edges' signing key")?);
+    let edge_keys = Arc::new(std::sync::RwLock::new(
+        db::edge_keys(&pool, &master).await.context("loading the edges' signing key")?,
+    ));
     let seller = match (&cli.seller_country, cli.vat_rate) {
         (Some(country), Some(rate)) => {
             if !tax::EU.contains(&country.as_str()) || !(0.0..=40.0).contains(&rate) {
@@ -337,7 +343,7 @@ async fn main() -> Result<()> {
         s3_region: Arc::from(cli.s3_region),
         edge_hostname: cli.edge_hostname.map(Arc::from),
         cli_dir: cli.cli_dir.map(Arc::from),
-        edge_key,
+        edge_keys,
         console_hostname: cli.console_hostname.map(Arc::from),
         console_tls: Default::default(),
         console_attempt: Default::default(),
@@ -410,6 +416,13 @@ async fn main() -> Result<()> {
     {
         let st = state.core.clone();
         tokio::spawn(leader::run_as_leader(ha_leader.clone(), "notify", move || notify::run(st.clone())));
+    }
+    if cli.edge_key_rotate_secs > 0 {
+        let st = state.core.clone();
+        let every = std::time::Duration::from_secs(cli.edge_key_rotate_secs);
+        tokio::spawn(leader::run_as_leader(ha_leader.clone(), "edge-key-rotator", move || {
+            public::run_edge_key_rotator(st.clone(), every)
+        }));
     }
     {
         let st = state.clone();

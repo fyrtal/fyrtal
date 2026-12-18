@@ -1379,6 +1379,10 @@ function nextOp(obj, rand, counter) {
             delete spec.logs.loki;
             if (Object.keys(spec.logs).length === 0) delete spec.logs;
           }
+          if (spec.logs && spec.logs.victoriaLogs === name) {
+            delete spec.logs.victoriaLogs;
+            if (Object.keys(spec.logs).length === 0) delete spec.logs;
+          }
         },
       };
     }
@@ -1501,6 +1505,7 @@ function nextOp(obj, rand, counter) {
             renameUse(r, name, to);
           }
           if (spec.logs && spec.logs.loki === name) spec.logs.loki = to;
+          if (spec.logs && spec.logs.victoriaLogs === name) spec.logs.victoriaLogs = to;
         },
       };
     }

@@ -69,6 +69,9 @@ struct RoutesFile {
     /// The key the edge signs its headers with, in hexadecimal.
     #[serde(default)]
     key: Option<String>,
+    /// Optional previous key kept during dual-key rotation overlap.
+    #[serde(default)]
+    previous_key: Option<String>,
 }
 
 fn from_hex(text: &str) -> Option<Vec<u8>> {
@@ -93,6 +96,20 @@ pub struct Table {
     backends_by_ip: HashMap<Ipv6Addr, SocketAddr>,
     challenges: HashMap<String, String>,
     key: Option<Vec<u8>>,
+    previous_key: Option<Vec<u8>>,
+}
+
+fn normalise_route_key(raw: &str) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix("*.") {
+        let base = normalise_host(rest)?;
+        return base.contains('.').then(|| format!("*.{base}"));
+    }
+    normalise_host(raw)
+}
+
+fn wildcard_parent(host: &str) -> Option<String> {
+    let (_, parent) = host.split_once('.')?;
+    parent.contains('.').then(|| format!("*.{parent}"))
 }
 
 impl Table {
@@ -115,7 +132,7 @@ impl Table {
         let mut routes = HashMap::new();
         let mut backends_by_ip = HashMap::new();
         for (host, addresses) in file.routes {
-            let name = normalise_host(&host).ok_or_else(|| anyhow!("{host:?} is not a host name"))?;
+            let name = normalise_route_key(&host).ok_or_else(|| anyhow!("{host:?} is not a host name"))?;
             let backends = addresses
                 .iter()
                 .map(|a| a.parse().with_context(|| format!("backend {a:?} of {host} is not an address with a port")))
@@ -133,7 +150,13 @@ impl Table {
             Some(text) => Some(from_hex(text).ok_or_else(|| anyhow!("the signing key is not hexadecimal"))?),
             None => None,
         };
-        Ok(Self { routes, backends_by_ip, challenges: file.challenges, key })
+        let previous_key = match &file.previous_key {
+            Some(text) if !text.is_empty() => Some(
+                from_hex(text).ok_or_else(|| anyhow!("the previous signing key is not hexadecimal"))?,
+            ),
+            _ => None,
+        };
+        Ok(Self { routes, backends_by_ip, challenges: file.challenges, key, previous_key })
     }
 
     /// Resolves an active backend SocketAddr by its IPv6 (or IPv4-mapped IPv6) address.
@@ -142,9 +165,10 @@ impl Table {
         self.backends_by_ip.get(&ip).copied()
     }
 
-    /// Whether `host` (already normalised) is served here.
+    /// Whether `host` (already normalised) is served here (exact match or single-label wildcard).
     pub fn has_route(&self, host: &str) -> bool {
         self.routes.contains_key(host)
+            || wildcard_parent(host).is_some_and(|w| self.routes.contains_key(&w))
     }
 
     /// The backends of `host` in the order to try them for one connection, or
@@ -161,7 +185,10 @@ impl Table {
     /// machine are tried first (round-robin), with remote pods appended as
     /// automatic failover so local traffic skips a cross-host network hop.
     pub fn backends_preferring(&self, host: &str, local: Option<LocalPrefix>) -> Option<Vec<SocketAddr>> {
-        let route = self.routes.get(host)?;
+        let route = self
+            .routes
+            .get(host)
+            .or_else(|| wildcard_parent(host).and_then(|w| self.routes.get(&w)))?;
         let count = route.backends.len();
         if count == 0 {
             return Some(Vec::new());
@@ -193,6 +220,12 @@ impl Table {
     /// out accept no connection without the signature.
     pub fn key(&self) -> Option<&[u8]> {
         self.key.as_deref()
+    }
+
+    /// Previous signing key accepted for QUIC SCID / return-envelope verification
+    /// during key rotation overlap.
+    pub fn previous_key(&self) -> Option<&[u8]> {
+        self.previous_key.as_deref()
     }
 
     /// The key authorization to serve for an ACME HTTP-01 `token`.
@@ -514,5 +547,22 @@ mod tests {
         write_atomically(&path, "{}");
         watcher.poll().await;
         assert_eq!(watcher.problem, None);
+    }
+
+    #[test]
+    fn wildcard_routes_match_single_subdomain_with_exact_precedence() {
+        let json = br#"{
+            "routes": {
+                "*.example.com": ["[::1]:8443"],
+                "api.example.com": ["[::2]:8443"]
+            }
+        }"#;
+        let table = Table::parse(json).unwrap();
+        assert!(table.has_route("shop.example.com"));
+        assert_eq!(table.backends("shop.example.com"), Some(vec!["[::1]:8443".parse().unwrap()]));
+        assert_eq!(table.backends("api.example.com"), Some(vec!["[::2]:8443".parse().unwrap()]));
+        assert!(!table.has_route("deep.sub.example.com"));
+        assert!(!table.has_route("example.com"));
+        assert!(Table::parse(br#"{"routes":{"*.com":["[::1]:8443"]}}"#).is_err());
     }
 }

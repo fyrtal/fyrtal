@@ -86,7 +86,7 @@ pub struct RouterTable {
     /// Per-identity mTLS acceptors for mesh port 7443 (keyed by function identity / SNI).
     pub mesh_acceptors: HashMap<String, TlsAcceptor>,
     /// Optional edge HMAC key (from `edge.json`) for verifying signed PROXY v2 headers.
-    pub edge_key: Option<Vec<u8>>,
+    pub edge_keys: Vec<Vec<u8>>,
 }
 
 pub type SharedRouter = Arc<RwLock<Arc<RouterTable>>>;
@@ -191,9 +191,9 @@ async fn handle_public_conn(
         return Ok(());
     };
 
-    // If `edge_key` is configured, read & verify the signed PROXY v2 header from `fyrtal-edge`.
-    let client_ip = if let Some(key) = &table.edge_key {
-        read_signed_proxy_v2(&mut stream, key).await?
+    // If `edge_keys` is configured, read & verify the signed PROXY v2 header from `fyrtal-edge`.
+    let client_ip = if !table.edge_keys.is_empty() {
+        read_signed_proxy_v2(&mut stream, &table.edge_keys).await?
     } else {
         peer.ip()
     };
@@ -482,7 +482,7 @@ fn peer_san_dns(tls: &tokio_rustls::server::TlsStream<TcpStream>) -> Option<Stri
 }
 
 /// Reads and verifies the Fyrtal signed PROXY protocol v2 preamble from `fyrtal-edge`.
-async fn read_signed_proxy_v2(stream: &mut TcpStream, key: &[u8]) -> Result<IpAddr> {
+async fn read_signed_proxy_v2(stream: &mut TcpStream, keys: &[Vec<u8>]) -> Result<IpAddr> {
     let mut head = [0u8; 16];
     timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut head))
         .await
@@ -533,12 +533,16 @@ async fn read_signed_proxy_v2(stream: &mut TcpStream, key: &[u8]) -> Result<IpAd
             if now.abs_diff(ts) > SIGNATURE_AGE {
                 bail!("expired edge PROXY v2 signature");
             }
-            let hkey = hmac::Key::new(hmac::HMAC_SHA256, key);
             let mut msg = Vec::with_capacity(SIGNED_AS.len() + 8 + addr_len);
             msg.extend_from_slice(SIGNED_AS);
             msg.extend_from_slice(&val[..8]);
             msg.extend_from_slice(&body[..addr_len]);
-            hmac::verify(&hkey, &msg, &val[8..]).map_err(|_| anyhow!("invalid edge PROXY v2 signature"))?;
+            let ok = keys
+                .iter()
+                .any(|key| hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, key), &msg, &val[8..]).is_ok());
+            if !ok {
+                bail!("invalid edge PROXY v2 signature");
+            }
             verified = true;
             break;
         }

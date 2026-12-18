@@ -77,6 +77,9 @@ struct Cli {
     /// Public hostname of the edge nodes, shown in custom-domain DNS instructions.
     #[arg(long, env = "FYRTAL_EDGE_HOSTNAME")]
     edge_hostname: Option<String>,
+    /// How often to automatically rotate the edge signing key in seconds (0 disables).
+    #[arg(long, env = "FYRTAL_EDGE_KEY_ROTATE_SECS", default_value_t = 86_400)]
+    edge_key_rotate_secs: u64,
     /// Directory holding pre-built `fyrtal` CLI binaries to serve at `/cli/{file}`.
     #[arg(long, env = "FYRTAL_CLI_DIR")]
     cli_dir: Option<PathBuf>,
@@ -154,7 +157,9 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    let edge_key: Arc<str> = Arc::from(db::edge_key(&pool, &master).await.context("loading the edges' signing key")?);
+    let edge_keys = Arc::new(std::sync::RwLock::new(
+        db::edge_keys(&pool, &master).await.context("loading the edges' signing key")?,
+    ));
     if cli.outbound_allow_private {
         eprintln!("fyrtal-control: hooks may be plain HTTP and in private networks; this is for development only");
         outbound::allow_private_for_development();
@@ -225,7 +230,7 @@ async fn main() -> Result<()> {
         s3_region: Arc::from(cli.s3_region),
         edge_hostname: cli.edge_hostname.map(Arc::from),
         cli_dir: cli.cli_dir.map(Arc::from),
-        edge_key,
+        edge_keys,
         console_hostname: cli.console_hostname.map(Arc::from),
         console_tls: Default::default(),
         console_attempt: Default::default(),
@@ -263,6 +268,13 @@ async fn main() -> Result<()> {
     {
         let st = state.clone();
         tokio::spawn(leader::run_as_leader(ha_leader.clone(), "watch", move || fyrtal_core::watch::run(st.clone())));
+    }
+    if cli.edge_key_rotate_secs > 0 {
+        let st = state.clone();
+        let every = std::time::Duration::from_secs(cli.edge_key_rotate_secs);
+        tokio::spawn(leader::run_as_leader(ha_leader.clone(), "edge-key-rotator", move || {
+            public::run_edge_key_rotator(st.clone(), every)
+        }));
     }
 
     if let Some(zone) = state.acme_dns_zone.as_deref() {

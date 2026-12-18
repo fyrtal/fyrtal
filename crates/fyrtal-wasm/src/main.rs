@@ -105,6 +105,9 @@ struct DesiredFile {
     /// Hex-encoded Fyrtal edge PROXY v2 HMAC key (from `edge.json`).
     #[serde(default)]
     edge_key_hex: Option<String>,
+    /// Optional previous edge HMAC key accepted during key rotation overlap.
+    #[serde(default)]
+    previous_edge_key_hex: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -285,7 +288,14 @@ async fn reload(
     let prev = router.read().unwrap().clone();
 
     let mut next = RouterTable::default();
-    next.edge_key = desired.edge_key_hex.as_deref().and_then(decode_hex);
+    if let Some(k) = desired.edge_key_hex.as_deref().and_then(decode_hex) {
+        next.edge_keys.push(k);
+    }
+    if let Some(prev) = desired.previous_edge_key_hex.as_deref().and_then(decode_hex) {
+        if !next.edge_keys.contains(&prev) {
+            next.edge_keys.push(prev);
+        }
+    }
     let mut all_public_certs: Vec<PublicCertEntry> = Vec::new();
     let mut errors: HashMap<String, String> = HashMap::new();
 
