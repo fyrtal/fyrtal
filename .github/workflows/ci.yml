@@ -35,3 +35,54 @@ jobs:
           fetch-depth: 2
       - name: Run old-agent vs HEAD-control skew test
         run: dev/try-skew.sh
+
+  cli:
+    name: Cross-Platform CLI (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: fyrtal-linux-amd64
+            bin: fyrtal
+            target: ""
+          - os: macos-latest
+            asset: fyrtal-darwin-arm64
+            bin: fyrtal
+            target: ""
+          - os: macos-latest
+            asset: fyrtal-darwin-amd64
+            bin: fyrtal
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            asset: fyrtal-windows-amd64.exe
+            bin: fyrtal.exe
+            target: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cmake (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake
+      - name: Test fyrtal-cli
+        if: matrix.target == ''
+        run: cargo test -p fyrtal-cli
+      - name: Build fyrtal-cli
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release -p fyrtal-cli --target "${{ matrix.target }}"
+            src="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          else
+            cargo build --release -p fyrtal-cli
+            src="target/release/${{ matrix.bin }}"
+          fi
+          mkdir -p dist
+          cp "$src" "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}

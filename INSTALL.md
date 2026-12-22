@@ -104,7 +104,11 @@ Logs: `journalctl -u fyrtal-agent -t fyrtal-agent` (without `-t`, podman's own l
 3. From one host, `ping` a pod's address on the other.
 4. `journalctl -u fyrtal-agent -t fyrtal-agent | grep WARNING` prints nothing. A warning about volume size limits means the filesystem cannot hold a volume to its size, and the host must not take customers.
 5. Reboot a host. Its pods are back within a minute without anyone doing anything.
-6. Run the scenarios in `dev/` against the installation's two hosts. **This step does not exist yet:** the scenarios start their own machines in containers and need to learn to use given ones.
+6. Run the deploy smoke test against your installation:
+   ```
+   dev/try-deploy.sh --target https://console.example.com --token <owner-token>
+   ```
+   Add `--insecure` while still on `--letsencrypt-staging` (or `--zone <zone>` to pick a specific zone). It deploys a throwaway `fyrtal-smoke-*` project, verifies rolling updates, jobs, rollback on failure, and cancellation over the API, then deletes the project on exit (set `KEEP=1` to inspect it). The other `dev/try-*.sh` scenarios still start their own Docker containers.
 
 ## Upgrading
 

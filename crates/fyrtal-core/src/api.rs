@@ -2242,18 +2242,26 @@ async fn import_spec(State(state): State<AppState>, headers: HeaderMap, Json(bod
 /// The `fyrtal` command line for one system, as `fyrtal-<os>-<arch>`. A
 /// pipeline downloads it from the installation it deploys to, so the two
 /// always match. Needs no token: it is the same program for everyone.
+fn cli_file_valid(file: &str) -> bool {
+    file.strip_prefix("fyrtal-").is_some_and(|rest| {
+        let base = rest.strip_suffix(".exe").unwrap_or(rest);
+        !base.is_empty()
+            && rest.len() <= 40
+            && base.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 async fn cli_file(State(state): State<AppState>, Path(file): Path<String>) -> ApiResult<Response> {
     let missing = || ApiError::new(StatusCode::NOT_FOUND, "this installation does not hand out the command line for that system");
     // Only names of the expected shape, so the path cannot lead anywhere else.
-    let shaped = file.strip_prefix("fyrtal-").is_some_and(|rest| {
-        !rest.is_empty() && rest.len() <= 40 && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    });
+    let shaped = cli_file_valid(&file);
     let dir = state.cli_dir.as_deref().filter(|_| shaped).ok_or_else(missing)?;
     let bytes = tokio::fs::read(dir.join(&file)).await.map_err(|_| missing())?;
+    let download_name = if file.ends_with(".exe") { "fyrtal.exe" } else { "fyrtal" };
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CONTENT_DISPOSITION, "attachment; filename=\"fyrtal\"".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{download_name}\"")),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ],
         bytes,
@@ -2369,4 +2377,24 @@ async fn list_audit(
         })
         .collect();
     Ok(Json(json!({ "entries": entries })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_file_valid;
+
+    #[test]
+    fn cli_file_names_allow_cross_platform_and_reject_traversal() {
+        assert!(cli_file_valid("fyrtal-linux-amd64"));
+        assert!(cli_file_valid("fyrtal-linux-arm64"));
+        assert!(cli_file_valid("fyrtal-darwin-arm64"));
+        assert!(cli_file_valid("fyrtal-darwin-amd64"));
+        assert!(cli_file_valid("fyrtal-windows-amd64.exe"));
+        assert!(!cli_file_valid("fyrtal-"));
+        assert!(!cli_file_valid("fyrtal-.exe"));
+        assert!(!cli_file_valid("fyrtal-../etc/passwd"));
+        assert!(!cli_file_valid("fyrtal-linux-amd64.sh"));
+        assert!(!cli_file_valid("fyrtal-windows-amd64.exe.exe"));
+        assert!(!cli_file_valid("other-linux-amd64"));
+    }
 }

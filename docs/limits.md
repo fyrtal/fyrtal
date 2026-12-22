@@ -24,7 +24,6 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 - **One container per pod, one port per service.** A second process belongs in a second service.
 - **Config and secret files are size-bounded.** Services can mount read-only `files` (up to 256 KiB per service) and `secretFiles` from `spec.secrets`, but not arbitrary host paths.
 - **No preview environments** per branch or pull request.
-- **The command line exists for Linux only.** On macOS and Windows, use the console or a pipeline.
 - **Jobs may run more than once.** If the machinery restarts in the middle of a run, the job is started again. Write jobs so that a second run does no harm.
 
 ## Network

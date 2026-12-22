@@ -21,7 +21,69 @@ OWNER=dev-owner-token-0123456789
 MASTER=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
 failed=0
 
+# Optional remote target mode: run a scenario against an existing installation
+# instead of starting throwaway Docker containers.
+TARGET="${TARGET:-}"
+TARGET_INSECURE="${TARGET_INSECURE:-0}"
+TARGET_CA="${TARGET_CA:-}"
+ZONE="${ZONE:-}"
+PROJECT="${PROJECT:-}"
+
+is_remote() { [ -n "${TARGET:-}" ]; }
+
+parse_target_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target)    TARGET="${2:?--target requires a URL}"; shift 2 ;;
+      --target=*)  TARGET="${1#*=}"; shift ;;
+      --token)     FYRTAL_TOKEN="${2:?--token requires a token}"; shift 2 ;;
+      --token=*)   FYRTAL_TOKEN="${1#*=}"; shift ;;
+      --zone)      ZONE="${2:?--zone requires a zone name}"; shift 2 ;;
+      --zone=*)    ZONE="${1#*=}"; shift ;;
+      --project)   PROJECT="${2:?--project requires a project name}"; shift 2 ;;
+      --project=*) PROJECT="${1#*=}"; shift ;;
+      --insecure|-k) TARGET_INSECURE=1; shift ;;
+      --ca)        TARGET_CA="${2:?--ca requires a file path}"; shift 2 ;;
+      --ca=*)      TARGET_CA="${1#*=}"; shift ;;
+      -h|--help)
+        cat <<EOF
+Usage: $0 [--target URL --token TOKEN [--zone ZONE] [--project NAME] [--insecure] [--ca FILE]]
+
+Without --target (or TARGET env var), starts a throwaway Docker stack.
+With --target, runs against an existing Fyrtal control plane over HTTPS/HTTP.
+
+Environment overrides:
+  TARGET           Control plane URL (e.g. https://console.example.com)
+  FYRTAL_TOKEN     Bearer token with write/delete permissions on the target
+  ZONE             Target zone name (auto-detected from /v1/zones if omitted)
+  PROJECT          Project name to deploy (default: fyrtal-smoke-<pid> in --target mode)
+  TARGET_INSECURE  Set to 1 (or pass --insecure) to skip TLS verification (e.g. staging LE)
+  TARGET_CA        Path to a CA certificate bundle for curl (--ca)
+  KEEP             Set to 1 to keep containers (or the smoke-test project) after exit
+EOF
+        exit 0
+        ;;
+      *)
+        echo "unknown argument: $1 (try --help)" >&2
+        exit 2
+        ;;
+    esac
+  done
+  TARGET="${TARGET%/}"
+  if is_remote; then
+    local tok="${FYRTAL_TOKEN:-${TOKEN:-}}"
+    if [ -z "$tok" ]; then
+      echo "error: --target requires --token <token> (or FYRTAL_TOKEN env var)" >&2
+      exit 2
+    fi
+    OWNER="$tok"
+  fi
+}
+
 cleanup() {
+  if is_remote; then
+    return
+  fi
   if [ "${KEEP:-0}" = 1 ]; then
     echo "containers left running: $db $control $host"
     return
@@ -53,9 +115,28 @@ check_fails() {
   fi
 }
 
+skip() {
+  echo "  skip  $1"
+}
+
 # api METHOD PATH [TOKEN] [BODY-FILE] -> prints "<status>\n<body>"
 api() {
   local method="$1" path="$2" token="${3-$OWNER}" body="${4-}"
+  if is_remote; then
+    local tmp code
+    tmp="$(mktemp)"
+    local args=(-s -m 40 -o "$tmp" -w '%{http_code}' -X "$method")
+    [ "$TARGET_INSECURE" = 1 ] && args+=(-k)
+    [ -n "$TARGET_CA" ] && args+=(--cacert "$TARGET_CA")
+    [ -n "$token" ] && args+=(-H "Authorization: Bearer $token")
+    [ -n "$body" ] && args+=(--data-binary "@$body")
+    args+=("$TARGET$path")
+    code="$(curl "${args[@]}" || true)"
+    echo "$code"
+    cat "$tmp" 2>/dev/null
+    rm -f "$tmp"
+    return
+  fi
   local args=(-s -m 40 -o /tmp/api.body -w '%{http_code}' -X "$method" "http://$control:7000$path")
   [ -n "$token" ] && args+=(-H "Authorization: Bearer $token")
   [ -n "$body" ] && args+=(--data-binary "@$body")
@@ -242,10 +323,14 @@ agent_api() {
 finish() {
   if [ "$failed" -ne 0 ]; then
     echo
-    echo "---- agent log";   docker exec "$host" tail -40 /tmp/agent.log
-    echo "---- control log"; docker logs --tail 30 "$control" 2>&1
-    echo "---- supervisor logs"; on_host 'tail -n 6 /var/lib/fyrtal/pods/*/supervisor.log' 2>&1 | tail -60
-    echo "---- mesh log lines"; on_host 'grep -h "\"stream\":\"mesh\"" /var/lib/fyrtal/pods/*/logs/log.jsonl' 2>&1 | tail -30
+    if is_remote; then
+      echo "---- target: $TARGET (inspect journalctl -u fyrtal-control and fyrtal-agent on your servers)"
+    else
+      echo "---- agent log";   docker exec "$host" tail -40 /tmp/agent.log
+      echo "---- control log"; docker logs --tail 30 "$control" 2>&1
+      echo "---- supervisor logs"; on_host 'tail -n 6 /var/lib/fyrtal/pods/*/supervisor.log' 2>&1 | tail -60
+      echo "---- mesh log lines"; on_host 'grep -h "\"stream\":\"mesh\"" /var/lib/fyrtal/pods/*/logs/log.jsonl' 2>&1 | tail -30
+    fi
     exit 1
   fi
   echo

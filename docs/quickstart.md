@@ -38,10 +38,17 @@ fyrtal deploy --file fyrtal.yaml      # applies it and waits until it runs
 The `fyrtal` program is downloaded from your installation, so it always matches it:
 
 ```
+# Linux (amd64; use fyrtal-linux-arm64 on ARM64)
 curl -fsSL "$FYRTAL_URL/cli/fyrtal-linux-amd64" -o fyrtal && chmod +x fyrtal
+
+# macOS (Apple Silicon; use fyrtal-darwin-amd64 on Intel)
+curl -fsSL "$FYRTAL_URL/cli/fyrtal-darwin-arm64" -o fyrtal && chmod +x fyrtal
+
+# Windows (PowerShell)
+Invoke-WebRequest "$env:FYRTAL_URL/cli/fyrtal-windows-amd64.exe" -OutFile fyrtal.exe
 ```
 
-The other build is `fyrtal-linux-arm64`. An installation hands out the builds it was installed with; there is none for macOS or Windows yet, so on those use the console, a pipeline, or a Linux container.
+An installation serves whichever builds were placed in its `FYRTAL_CLI_DIR` (CI builds `fyrtal-linux-amd64`, `fyrtal-darwin-arm64`, `fyrtal-darwin-amd64`, and `fyrtal-windows-amd64.exe`). You can also build it locally on Linux, macOS, or Windows with `cargo install --path crates/fyrtal-cli`.
 
 ## 3. Open it
 
