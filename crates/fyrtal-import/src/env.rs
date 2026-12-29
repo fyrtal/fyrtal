@@ -107,8 +107,7 @@ pub fn parse_env(text: &str) -> Result<Vec<(String, String)>, String> {
 /// closing quote if it closed on this line, or `None` if it continues.
 /// Single quotes take everything literally; double quotes know the usual escapes.
 fn unquote_chunk<'a>(body: &'a str, quote: char, value: &mut String, pending_escape: &mut bool) -> Option<&'a str> {
-    let mut chars = body.char_indices();
-    while let Some((i, c)) = chars.next() {
+    for (i, c) in body.char_indices() {
         if *pending_escape {
             *pending_escape = false;
             match c {

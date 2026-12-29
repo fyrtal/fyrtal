@@ -440,6 +440,36 @@ impl HttpBody for H3RequestBody {
 
 // ---------- Connection & Request Handling ----------
 
+/// Strips HTTP/1.1 connection-specific headers that RFC 9114 §4.2 forbids in HTTP/3.
+fn strip_h3_forbidden_headers(headers: &mut hyper::HeaderMap) {
+    let mut nominated: Vec<hyper::header::HeaderName> = Vec::new();
+    for val in headers.get_all(hyper::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let name = token.trim();
+                if !name.is_empty() {
+                    if let Ok(hn) = hyper::header::HeaderName::from_bytes(name.as_bytes()) {
+                        nominated.push(hn);
+                    }
+                }
+            }
+        }
+    }
+    for name in nominated {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+    ] {
+        headers.remove(name);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_h3_connection(
     incoming: quinn::Incoming,
@@ -492,7 +522,9 @@ async fn handle_h3_connection(
                         false,
                     )
                     .await;
-                    let (resp_parts, mut resp_body) = resp.into_parts();
+                    let (mut resp_parts, mut resp_body) = resp.into_parts();
+                    strip_h3_forbidden_headers(&mut resp_parts.headers);
+                    resp_parts.version = hyper::Version::HTTP_3;
                     let resp_head = Response::from_parts(resp_parts, ());
                     if send_stream.send_response(resp_head).await.is_err() {
                         return;
@@ -799,6 +831,8 @@ mod tests {
         stream1.finish().await.unwrap();
         let resp1 = stream1.recv_response().await.unwrap();
         assert_eq!(resp1.status(), hyper::StatusCode::OK);
+        assert!(!resp1.headers().contains_key("connection"), "RFC 9114 forbids Connection in HTTP/3");
+        assert!(!resp1.headers().contains_key("transfer-encoding"), "RFC 9114 forbids Transfer-Encoding in HTTP/3");
         let mut body1 = Vec::new();
         while let Some(mut chunk) = stream1.recv_data().await.unwrap() {
             while chunk.has_remaining() {
@@ -863,5 +897,31 @@ mod tests {
         relay_task.abort();
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_rfc9114_forbidden_connection_headers() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("connection", "keep-alive, x-custom-hop".parse().unwrap());
+        headers.insert("keep-alive", "timeout=5".parse().unwrap());
+        headers.insert("proxy-connection", "keep-alive".parse().unwrap());
+        headers.insert("transfer-encoding", "chunked".parse().unwrap());
+        headers.insert("upgrade", "h2c".parse().unwrap());
+        headers.insert("te", "trailers".parse().unwrap());
+        headers.insert("x-custom-hop", "secret".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("x-app", "ok".parse().unwrap());
+
+        strip_h3_forbidden_headers(&mut headers);
+
+        assert!(!headers.contains_key("connection"));
+        assert!(!headers.contains_key("keep-alive"));
+        assert!(!headers.contains_key("proxy-connection"));
+        assert!(!headers.contains_key("transfer-encoding"));
+        assert!(!headers.contains_key("upgrade"));
+        assert!(!headers.contains_key("te"));
+        assert!(!headers.contains_key("x-custom-hop"));
+        assert_eq!(headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(headers.get("x-app").unwrap(), "ok");
     }
 }

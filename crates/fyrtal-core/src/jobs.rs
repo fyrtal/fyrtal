@@ -408,7 +408,8 @@ fn without_credentials(source: &str) -> String {
 }
 
 /// Validates a PostgreSQL connection URI for `pg_dump --dbname=...`.
-/// Rejects CLI flag injection, dangerous libpq file/host parameters, and non-public literal IPs.
+/// Rejects CLI flag injection, multi-host URIs, dangerous libpq file/host parameters,
+/// percent-encoded host/key smuggling, and non-public literal IPs (including IPv4-mapped IPv6).
 fn validate_import_source(source: &str) -> Result<(), &'static str> {
     let rest = source
         .strip_prefix("postgres://")
@@ -423,33 +424,35 @@ fn validate_import_source(source: &str) -> Result<(), &'static str> {
     if hostport.is_empty() {
         return Err("the database address must include a host name");
     }
+    // Reject libpq multi-host lists (e.g. `example.com,127.0.0.1:5432`) and percent-encoded host smuggling.
+    if hostport.contains(',') || hostport.contains('%') {
+        return Err("the database address must name a single external host");
+    }
     let host = if let Some(after) = hostport.strip_prefix('[') {
         let (ip, _) = after.split_once(']').ok_or("malformed IPv6 host in database address")?;
         ip
     } else {
         hostport.split(':').next().unwrap_or("")
     };
-    if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host.ends_with(".internal") || host.ends_with(".local") {
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host.is_empty()
+        || lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".local")
+    {
         return Err("the database address must point to an external host");
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let private = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
-                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
-        if private {
+    if let Ok(ip) = lower_host.parse::<std::net::IpAddr>() {
+        if crate::outbound::private(ip) {
             return Err("the database address cannot point to a local or private IP address");
         }
     }
     for param in query.split('&').filter(|p| !p.is_empty()) {
         let key = param.split('=').next().unwrap_or("").to_ascii_lowercase();
+        if key.contains('%') {
+            return Err("disallowed connection parameter in database address");
+        }
         if matches!(
             key.as_str(),
             "host" | "hostaddr" | "passfile" | "pgpassfile" | "service" | "sslkey" | "sslcert" | "sslrootcert" | "sslcrl" | "sslcrldir" | "sslpassword" | "krbsrvname"
@@ -600,5 +603,26 @@ mod tests {
         assert!(restore_point(&body(Some("a"), Some("b")), true).is_err());
         assert!(restore_point(&body(Some("../other/x"), None), true).is_err(), "a name cannot reach another database's backups");
         assert!(restore_point(&body(None, Some("now; rm -rf /")), true).is_err());
+    }
+
+    #[test]
+    fn import_source_rejects_multihost_ipv4_mapped_and_encoded_param_bypasses() {
+        assert!(validate_import_source("postgres://app:secret@db.example.com:5432/prod?sslmode=require").is_ok());
+        assert!(validate_import_source("postgresql://u:p@[2001:db8::5]:5432/prod").is_ok());
+        for bad in [
+            "postgres://u:p@example.com,127.0.0.1:5432/db",
+            "postgres://u:p@[::ffff:127.0.0.1]:5432/db",
+            "postgres://u:p@[::ffff:169.254.169.254]:5432/db",
+            "postgres://u:p@127.0.0.1:5432/db",
+            "postgres://u:p@db.INTERNAL:5432/db",
+            "postgres://u:p@db.LOCAL:5432/db",
+            "postgres://u:p@sub.localhost:5432/db",
+            "postgres://u:p@127.0.0.%31:5432/db",
+            "postgres://u:p@db.example.com:5432/db?%68ost=127.0.0.1",
+            "postgres://u:p@db.example.com:5432/db?pg%70assfile=/etc/passwd",
+            "postgres://u:p@db.example.com:5432/db?hostaddr=127.0.0.1",
+        ] {
+            assert!(validate_import_source(bad).is_err(), "expected {bad} to be rejected");
+        }
     }
 }

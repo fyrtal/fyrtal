@@ -26,7 +26,7 @@ use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -359,10 +359,8 @@ fn select_target<'a>(router: &'a RouterConfig, sni: Option<&str>, req_path: &str
     for r in &router.routes {
         if r.hostname.trim_end_matches('.').eq_ignore_ascii_case(sni_clean) {
             has_host_routes = true;
-            if path_matches(req_path, &r.path) {
-                if best.is_none_or(|b| r.path.len() > b.path.len()) {
-                    best = Some(r);
-                }
+            if path_matches(req_path, &r.path) && best.is_none_or(|b| r.path.len() > b.path.len()) {
+                best = Some(r);
             }
         }
     }
@@ -431,6 +429,41 @@ struct IdleHttp1 {
     returned_at: Instant,
 }
 
+/// Performs a bounded HTTP/2 cleartext (h2c) client handshake and waits for the
+/// sender to become ready, aborting the background connection driver on timeout
+/// or failure so stalled peers never leak tasks or wedge callers.
+async fn handshake_h2c_stream<IO>(
+    io: IO,
+    on_done: impl FnOnce() + Send + 'static,
+    wait: Duration,
+) -> Option<hyper::client::conn::http2::SendRequest<Body>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = timeout(
+        wait,
+        hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .handshake(TokioIo::new(io)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let conn_task = tokio::spawn(async move {
+        let _ = connection.await;
+        on_done();
+    });
+    match timeout(wait, sender.ready()).await {
+        Ok(Ok(())) if !sender.is_closed() => Some(sender),
+        _ => {
+            conn_task.abort();
+            None
+        }
+    }
+}
+
 /// Reusable upstream connection pool to the local container's `app` port.
 ///
 /// Eliminates per-request TCP connect and HTTP handshake overhead for both
@@ -438,7 +471,8 @@ struct IdleHttp1 {
 #[derive(Default)]
 pub(crate) struct LocalPool {
     http1: Mutex<Vec<IdleHttp1>>,
-    h2c: tokio::sync::Mutex<Option<hyper::client::conn::http2::SendRequest<Body>>>,
+    h2c: tokio::sync::Mutex<Option<(u64, hyper::client::conn::http2::SendRequest<Body>)>>,
+    next_gen: AtomicU64,
 }
 
 impl LocalPool {
@@ -493,39 +527,42 @@ impl LocalPool {
         app: SocketAddr,
         flow: &Arc<Flow>,
     ) -> Option<hyper::client::conn::http2::SendRequest<Body>> {
+        let mut failed_gen: Option<u64> = None;
         {
             let guard = self.h2c.lock().await;
-            if let Some(existing) = guard.as_ref() {
+            if let Some((gen, existing)) = guard.as_ref() {
                 if !existing.is_closed() {
+                    let gen = *gen;
                     let mut cloned = existing.clone();
                     drop(guard);
-                    if cloned.ready().await.is_ok() && !cloned.is_closed() {
+                    if timeout(HANDSHAKE_TIMEOUT, cloned.ready()).await.is_ok_and(|r| r.is_ok()) && !cloned.is_closed() {
                         return Some(cloned);
                     }
+                    failed_gen = Some(gen);
                 }
             }
         }
         let mut guard = self.h2c.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if !existing.is_closed() {
-                return Some(existing.clone());
+        if let Some((gen, existing)) = guard.as_ref() {
+            if Some(*gen) != failed_gen && !existing.is_closed() {
+                let gen = *gen;
+                let mut cloned = existing.clone();
+                drop(guard);
+                if timeout(HANDSHAKE_TIMEOUT, cloned.ready()).await.is_ok_and(|r| r.is_ok()) && !cloned.is_closed() {
+                    return Some(cloned);
+                }
+                guard = self.h2c.lock().await;
+                if guard.as_ref().is_some_and(|(cur, _)| *cur == gen) {
+                    *guard = None;
+                }
+            } else {
+                *guard = None;
             }
         }
         let plain = crate::mesh::connect_app(app).await.ok()?;
-        let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
-            .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
-            .handshake(TokioIo::new(Counted::new(plain, flow)))
-            .await
-            .ok()?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        if sender.ready().await.is_err() {
-            return None;
-        }
-        *guard = Some(sender.clone());
+        let sender = handshake_h2c_stream(Counted::new(plain, flow), || {}, HANDSHAKE_TIMEOUT).await?;
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *guard = Some((gen, sender.clone()));
         Some(sender)
     }
 }
@@ -595,7 +632,8 @@ struct IdlePeerHttp1 {
 #[derive(Default)]
 struct PeerSlot {
     http1: Mutex<Vec<IdlePeerHttp1>>,
-    h2c: tokio::sync::Mutex<Option<(u64, hyper::client::conn::http2::SendRequest<Body>)>>,
+    h2c: tokio::sync::Mutex<Option<(u64, u64, hyper::client::conn::http2::SendRequest<Body>)>>,
+    next_gen: AtomicU64,
 }
 
 /// Reusable HTTP/1.1 keep-alive and h2c connection pool to peer service pods
@@ -680,40 +718,47 @@ impl PeerPool {
     ) -> Option<hyper::client::conn::http2::SendRequest<Body>> {
         let slot = self.slot(addr)?;
         let tls_id = live.tls_id();
+        let mut failed_gen: Option<u64> = None;
         {
             let guard = slot.h2c.lock().await;
-            if let Some((cached_id, existing)) = guard.as_ref() {
+            if let Some((gen, cached_id, existing)) = guard.as_ref() {
                 if *cached_id == tls_id && !existing.is_closed() {
+                    let gen = *gen;
                     let mut cloned = existing.clone();
                     drop(guard);
-                    if cloned.ready().await.is_ok() && !cloned.is_closed() {
+                    if timeout(HANDSHAKE_TIMEOUT, cloned.ready()).await.is_ok_and(|r| r.is_ok()) && !cloned.is_closed() {
                         return Some(cloned);
                     }
+                    failed_gen = Some(gen);
                 }
             }
         }
         let mut guard = slot.h2c.lock().await;
-        if let Some((cached_id, existing)) = guard.as_ref() {
-            if *cached_id == tls_id && !existing.is_closed() {
-                return Some(existing.clone());
+        if let Some((gen, cached_id, existing)) = guard.as_ref() {
+            if *cached_id == tls_id && Some(*gen) != failed_gen && !existing.is_closed() {
+                let gen = *gen;
+                let mut cloned = existing.clone();
+                drop(guard);
+                if timeout(HANDSHAKE_TIMEOUT, cloned.ready()).await.is_ok_and(|r| r.is_ok()) && !cloned.is_closed() {
+                    return Some(cloned);
+                }
+                guard = slot.h2c.lock().await;
+                if guard.as_ref().is_some_and(|(cur, _, _)| *cur == gen) {
+                    *guard = None;
+                }
+            } else {
+                *guard = None;
             }
         }
         let (stream, stream_guard) = tunnels.open(addr, live, server_name).await.ok()?;
-        let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
-            .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
-            .handshake(TokioIo::new(Counted::new(stream, flow)))
-            .await
-            .ok()?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-            drop(stream_guard);
-        });
-        if sender.ready().await.is_err() {
-            return None;
-        }
-        *guard = Some((tls_id, sender.clone()));
+        let sender = handshake_h2c_stream(
+            Counted::new(stream, flow),
+            move || drop(stream_guard),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await?;
+        let gen = slot.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *guard = Some((gen, tls_id, sender.clone()));
         Some(sender)
     }
 }
@@ -1009,6 +1054,7 @@ pub(crate) fn read_keys(path: &Path) -> Option<Vec<Vec<u8>>> {
 }
 
 /// Accepts public connections on `listener` until the task is aborted.
+#[allow(dead_code)]
 pub async fn serve(listener: TcpListener, certificates: PathBuf, app: SocketAddr, log: Log, flow: Arc<Flow>) {
     serve_with_router_and_udp(
         listener,
@@ -1895,5 +1941,55 @@ mod tests {
         let parsed = read_keys(&key_file).unwrap();
         assert_eq!(parsed, keys);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h2c_handshake_times_out_promptly_on_stalled_peer() {
+        // 1-byte buffer ensures flushing the 24-byte HTTP/2 client preface stalls when the peer never reads.
+        let (client_io, _stalled_server_io) = tokio::io::duplex(1);
+        let started = Instant::now();
+        let got = handshake_h2c_stream(client_io, || {}, Duration::from_millis(80)).await;
+        assert!(got.is_none(), "stalled peer must time out instead of hanging forever");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn h2c_ready_handles_concurrent_requests_above_max_streams() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = hyper::service::service_fn(|_req: Request<Incoming>| async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .max_concurrent_streams(2)
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await;
+        });
+
+        let sender = handshake_h2c_stream(client_io, || {}, Duration::from_secs(2))
+            .await
+            .expect("h2c handshake succeeds");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let mut s = sender.clone();
+            handles.push(tokio::spawn(async move {
+                s.ready().await.unwrap();
+                let req = Request::builder()
+                    .uri("http://app.local/")
+                    .version(Version::HTTP_2)
+                    .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                    .unwrap();
+                let resp = s.send_request(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(&body[..], b"ok");
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        server_task.abort();
     }
 }

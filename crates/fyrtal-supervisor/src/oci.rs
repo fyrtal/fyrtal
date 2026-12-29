@@ -28,7 +28,7 @@ use fyrtal_spec::pod::PodSpec;
 use serde_json::{json, Value};
 use tokio::process::Command;
 
-use crate::image::{ImageConfig, Store};
+use crate::image::{ImageConfig, Store, StoreOptions};
 use crate::logs::Log;
 use crate::runtime::{BoxFuture, Runtime};
 use crate::supervisor::RegistryAuth;
@@ -90,6 +90,8 @@ pub struct OciConfig {
     pub userns: bool,
     /// DNS servers written into the container's `/etc/resolv.conf`.
     pub dns: Vec<String>,
+    /// OCI puller options (registry mirrors, peer blob cache, SSRF & size caps).
+    pub store_opts: StoreOptions,
 }
 
 pub struct OciRuntime {
@@ -99,7 +101,7 @@ pub struct OciRuntime {
 
 impl OciRuntime {
     pub fn new(cfg: OciConfig) -> Self {
-        let store = Store::new(cfg.image_store.clone());
+        let store = Store::with_options(cfg.image_store.clone(), cfg.store_opts.clone());
         Self { cfg, store }
     }
 
@@ -169,9 +171,13 @@ impl OciRuntime {
         let cgroup_rel = container_cgroup_rel_path(name);
         fs::write(bundle.join("cgroup.path"), &cgroup_rel)?;
 
+        let (uid, gid) = resolve_image_user(&rootfs, &stored.config.user);
+
         let oci_json = build_oci_config(
             spec,
             &stored.config,
+            uid,
+            gid,
             netns_path,
             &cgroup_rel,
             &resolv_path,
@@ -405,11 +411,76 @@ fn write_resolv_conf(path: &Path, dns: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Resolves an OCI image `User` string (`""`, `"1000"`, `"1000:2000"`, `"node"`,
+/// `"node:staff"`) against `rootfs/etc/passwd` and `rootfs/etc/group`.
+pub fn resolve_image_user(rootfs: &Path, user_spec: &str) -> (u32, u32) {
+    let trimmed = user_spec.trim();
+    if trimmed.is_empty() {
+        return (0, 0);
+    }
+    let (user_part, group_part) = match trimmed.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (trimmed, None),
+    };
+    let passwd = fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
+    let group_file = fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
+
+    let (uid, passwd_gid) = if let Ok(n) = user_part.parse::<u32>() {
+        let g = passwd
+            .lines()
+            .find_map(|line| {
+                let mut cols = line.split(':');
+                let _name = cols.next()?;
+                let _pw = cols.next()?;
+                let u: u32 = cols.next()?.parse().ok()?;
+                let g: u32 = cols.next()?.parse().ok()?;
+                (u == n).then_some(g)
+            })
+            .unwrap_or(0);
+        (n, g)
+    } else {
+        passwd
+            .lines()
+            .find_map(|line| {
+                let mut cols = line.split(':');
+                let name = cols.next()?;
+                let _pw = cols.next()?;
+                let u: u32 = cols.next()?.parse().ok()?;
+                let g: u32 = cols.next()?.parse().ok()?;
+                (name == user_part).then_some((u, g))
+            })
+            .unwrap_or((0, 0))
+    };
+
+    let gid = match group_part {
+        Some(g) if !g.is_empty() => {
+            if let Ok(n) = g.parse::<u32>() {
+                n
+            } else {
+                group_file
+                    .lines()
+                    .find_map(|line| {
+                        let mut cols = line.split(':');
+                        let name = cols.next()?;
+                        let _pw = cols.next()?;
+                        let id: u32 = cols.next()?.parse().ok()?;
+                        (name == g).then_some(id)
+                    })
+                    .unwrap_or(passwd_gid)
+            }
+        }
+        _ => passwd_gid,
+    };
+    (uid, gid)
+}
+
 /// Builds a complete OCI Runtime Spec `config.json` document.
 #[allow(clippy::too_many_arguments)]
 pub fn build_oci_config(
     spec: &PodSpec,
     img: &ImageConfig,
+    uid: u32,
+    gid: u32,
     netns_path: &str,
     cgroup_rel_path: &str,
     resolv_conf_path: &Path,
@@ -565,7 +636,7 @@ pub fn build_oci_config(
         "ociVersion": "1.0.2-dev",
         "process": {
             "terminal": false,
-            "user": { "uid": 0, "gid": 0 },
+            "user": { "uid": uid, "gid": gid },
             "args": argv,
             "env": env,
             "cwd": cwd,
@@ -882,6 +953,8 @@ mod tests {
         let cfg = build_oci_config(
             &s,
             &img,
+            1000,
+            1000,
             "/run/netns/fy-web-1",
             "/fyrtal/containers/fy-web-1",
             Path::new("/run/fyrtal/oci/bundles/fy-web-1/resolv.conf"),
@@ -894,6 +967,8 @@ mod tests {
             4000,
         );
         assert_eq!(cfg["hostname"], "web-1");
+        assert_eq!(cfg["process"]["user"]["uid"], 1000);
+        assert_eq!(cfg["process"]["user"]["gid"], 1000);
         assert_eq!(cfg["process"]["cwd"], "/app");
         assert_eq!(cfg["process"]["noNewPrivileges"], true);
         assert_eq!(cfg["process"]["args"], json!(["/app/server", "--port", "8080"]));
@@ -915,5 +990,27 @@ mod tests {
     fn parses_cgroup_v2_oom_events() {
         assert_eq!(parse_oom_kill_count("low 0\nhigh 0\nmax 2\noom 1\noom_kill 1\n"), 1);
         assert_eq!(parse_oom_kill_count("low 0\noom_kill 0\n"), 0);
+    }
+
+    #[test]
+    fn resolves_oci_image_user_from_numeric_and_passwd() {
+        let dir = std::env::temp_dir().join(format!("fyrtal-user-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::write(
+            dir.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000::/home/node:/bin/sh\npostgres:x:999:999::/var/lib/postgresql:/bin/bash\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/group"), "root:x:0:\nstaff:x:50:\nnode:x:1000:\n").unwrap();
+
+        assert_eq!(resolve_image_user(&dir, ""), (0, 0));
+        assert_eq!(resolve_image_user(&dir, "65532:65532"), (65532, 65532));
+        assert_eq!(resolve_image_user(&dir, "1000"), (1000, 1000));
+        assert_eq!(resolve_image_user(&dir, "node"), (1000, 1000));
+        assert_eq!(resolve_image_user(&dir, "node:staff"), (1000, 50));
+        assert_eq!(resolve_image_user(&dir, "postgres:999"), (999, 999));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

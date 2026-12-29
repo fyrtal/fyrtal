@@ -1000,8 +1000,10 @@ async fn public_listener_serves_routes_and_refuses_oversized_bodies() {
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0].0, "broken.production.p1.fyrtal.internal");
 
-    let mut table = RouterTable::default();
-    table.public_acceptor = public_acceptor;
+    let mut table = RouterTable {
+        public_acceptor,
+        ..Default::default()
+    };
     table.by_hostname.insert(hostname.into(), "fn-web".into());
     table.functions.insert("fn-web".into(), Arc::new(func));
     let shared: SharedRouter = Arc::new(RwLock::new(Arc::new(table)));

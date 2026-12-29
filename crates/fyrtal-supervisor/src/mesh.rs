@@ -660,7 +660,7 @@ pub async fn run_with_listeners(
     let shared: Shared = Shared::default();
     let mut tasks = JoinSet::new();
     tasks.spawn(reload_loop(paths.clone(), shared.clone(), log.clone(), reload.clone()));
-    tasks.spawn(crate::forward::run(paths.log_dir.clone(), paths.logs_sent.clone(), shared.clone(), log.clone(), drain));
+    tasks.spawn(crate::forward::run(paths.log_dir.clone(), paths.logs_sent.clone(), shared.clone(), log.clone(), drain, local_prefix));
 
     if let (Some(port), Some(std_l)) = (mesh.app_port, listeners.inbound) {
         if let Ok(listener) = TcpListener::from_std(std_l) {

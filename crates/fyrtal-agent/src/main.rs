@@ -12,6 +12,7 @@
 //! certificate. All private keys, the host's and the pods', are generated here
 //! and never leave the machine: only signing requests are sent.
 
+mod blobs;
 mod firewall;
 mod logtail;
 mod pods;
@@ -120,9 +121,26 @@ struct Cli {
     /// Optional unprivileged user for supervisor TLS/HTTP/mTLS proxy subprocesses.
     #[arg(long, env = "FYRTAL_PROXY_USER")]
     proxy_user: Option<String>,
-    /// Hours before unused images in the direct OCI store are garbage-collected (0 disables).
+    /// Hours before unused images in the image store are garbage-collected (0 disables).
     #[arg(long, env = "FYRTAL_IMAGE_GC_HOURS", default_value_t = 24)]
     image_gc_hours: u64,
+    /// Maximum disk budget in GiB for the direct OCI image store; LRU inactive images
+    /// are evicted first when exceeded (0 disables size cap).
+    #[arg(long, env = "FYRTAL_IMAGE_STORE_MAX_GB", default_value_t = 20)]
+    image_store_max_gb: u64,
+    /// Registry pull-through mirrors (`docker.io=https://mirror.gcr.io`), comma-separated.
+    #[arg(long, env = "FYRTAL_REGISTRY_MIRRORS", value_delimiter = ',')]
+    registry_mirror: Vec<String>,
+    /// Optional address to serve verified local OCI blobs over Platform CA mTLS to peer hosts
+    /// (e.g. `[::]:7446`).
+    #[arg(long, env = "FYRTAL_BLOB_PEER_LISTEN")]
+    blob_peer_listen: Option<std::net::SocketAddr>,
+    /// Peer host blob cache URLs (`https://[fd00::2]:7446`), comma-separated.
+    #[arg(long, env = "FYRTAL_BLOB_PEERS", value_delimiter = ',')]
+    blob_peers: Vec<String>,
+    /// Allow private/loopback registry hosts and auth realms (development only).
+    #[arg(long, env = "FYRTAL_ALLOW_PRIVATE_REGISTRIES")]
+    allow_private_registries: bool,
     #[arg(long, default_value = "fyrtal-supervisor")]
     supervisor: String,
     #[arg(long, default_value = "podman")]
@@ -301,6 +319,30 @@ async fn main() -> Result<()> {
         if let Some(user) = cli.proxy_user.as_deref().filter(|u| !u.trim().is_empty()) {
             std::env::set_var("FYRTAL_PROXY_USER", user);
         }
+        let mirrors: Vec<String> = cli
+            .registry_mirror
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !mirrors.is_empty() {
+            fyrtal_spec::pod::parse_registry_mirrors(&mirrors)?;
+            std::env::set_var("FYRTAL_REGISTRY_MIRRORS", mirrors.join(","));
+        }
+        let peers: Vec<String> = cli
+            .blob_peers
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !peers.is_empty() {
+            std::env::set_var("FYRTAL_BLOB_PEERS", peers.join(","));
+            std::env::set_var("FYRTAL_BLOB_PEER_CA", &cli.control_ca);
+            std::env::set_var("FYRTAL_BLOB_PEER_CERT", cli.state_dir.join("host-identity.pem"));
+        }
+        if cli.allow_private_registries {
+            std::env::set_var("FYRTAL_ALLOW_PRIVATE_REGISTRIES", "true");
+        }
     } else {
         eprintln!("fyrtal-agent: running as dedicated edge node (no pods will be placed here)");
     }
@@ -380,6 +422,16 @@ async fn main() -> Result<()> {
     let snapshots = tokio::spawn(snapshot_loop(agent.clone()));
     let requests = tokio::spawn(request_loop(agent.clone()));
     let image_gc = tokio::spawn(image_gc_loop(agent.clone()));
+    let blob_server = agent.cli.blob_peer_listen.map(|listen| {
+        let blobs_dir = agent.cli.state_dir.join("images").join("blobs").join("sha256");
+        let ca_path = agent.cli.control_ca.clone();
+        let id_path = agent.identity_path();
+        tokio::spawn(async move {
+            if let Err(e) = blobs::serve(listen, blobs_dir, ca_path, id_path).await {
+                eprintln!("fyrtal-agent: peer OCI blob cache stopped: {e:#}");
+            }
+        })
+    });
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -394,6 +446,9 @@ async fn main() -> Result<()> {
     snapshots.abort();
     requests.abort();
     image_gc.abort();
+    if let Some(task) = blob_server {
+        task.abort();
+    }
     Ok(())
 }
 
@@ -1532,9 +1587,31 @@ fn lookup_user_gid(username: &str) -> Result<u32> {
     Ok(gid)
 }
 
-/// Garbage-collects unused manifests, unpacked layers, and blobs in the direct
-/// OCI image store (`<state_dir>/images`).
-fn prune_oci_images(store_root: &Path, active_images: &std::collections::HashSet<String>, min_age: Duration) -> (usize, usize, usize) {
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else { return 0 };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&p));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Garbage-collects unused manifests, unpacked layers, blobs, and stale project
+/// access markers in the direct OCI image store (`<state_dir>/images`), enforcing
+/// both `min_age` and an LRU disk budget (`max_bytes`).
+fn prune_oci_images(
+    store_root: &Path,
+    access_dir: &Path,
+    active_images: &std::collections::HashSet<String>,
+    min_age: Duration,
+    max_bytes: u64,
+) -> (usize, usize, usize) {
     let manifests_dir = store_root.join("manifests");
     if !manifests_dir.is_dir() {
         return (0, 0, 0);
@@ -1544,9 +1621,9 @@ fn prune_oci_images(store_root: &Path, active_images: &std::collections::HashSet
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let cutoff = now_ms.saturating_sub(min_age.as_millis() as u64);
-    let mut keep_layers = std::collections::HashSet::new();
-    let mut keep_blobs = std::collections::HashSet::new();
+    let mut kept: Vec<(PathBuf, Value, u64)> = Vec::new();
     let mut removed_manifests = 0usize;
+    let mut removed_images = std::collections::HashSet::new();
 
     if let Ok(entries) = fs::read_dir(&manifests_dir) {
         for entry in entries.flatten() {
@@ -1562,17 +1639,77 @@ fn prune_oci_images(store_root: &Path, active_images: &std::collections::HashSet
             let img = v["image"].as_str().unwrap_or_default();
             let last_used = v["last_used_ms"].as_u64().unwrap_or(0);
             if active_images.contains(img) || last_used >= cutoff {
+                kept.push((path, v, last_used));
+            } else if fs::remove_file(&path).is_ok() {
+                removed_manifests += 1;
+                removed_images.insert(img.to_string());
+            }
+        }
+    }
+
+    // Enforce LRU disk budget by evicting least-recently-used inactive images first.
+    if max_bytes > 0 {
+        let mut layer_sizes = std::collections::HashMap::new();
+        let mut blob_sizes = std::collections::HashMap::new();
+        if let Ok(entries) = fs::read_dir(store_root.join("layers")) {
+            for e in entries.flatten() {
+                layer_sizes.insert(e.file_name().to_string_lossy().to_string(), dir_size_bytes(&e.path()));
+            }
+        }
+        if let Ok(entries) = fs::read_dir(store_root.join("blobs").join("sha256")) {
+            for e in entries.flatten() {
+                blob_sizes.insert(
+                    e.file_name().to_string_lossy().to_string(),
+                    e.metadata().map(|m| m.len()).unwrap_or(0),
+                );
+            }
+        }
+        kept.sort_by_key(|(_, _, last_used)| *last_used);
+        loop {
+            let mut ref_layers = std::collections::HashSet::new();
+            let mut ref_blobs = std::collections::HashSet::new();
+            for (_, v, _) in &kept {
                 if let Some(hex) = v["config_digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
-                    keep_blobs.insert(hex.to_string());
+                    ref_blobs.insert(hex);
                 }
                 for d in v["layers"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                     if let Some(hex) = d.strip_prefix("sha256:") {
-                        keep_layers.insert(hex.to_string());
-                        keep_blobs.insert(hex.to_string());
+                        ref_layers.insert(hex);
+                        ref_blobs.insert(hex);
                     }
                 }
-            } else if fs::remove_file(&path).is_ok() {
+            }
+            let usage: u64 = ref_layers.iter().filter_map(|h| layer_sizes.get(*h)).sum::<u64>()
+                + ref_blobs.iter().filter_map(|h| blob_sizes.get(*h)).sum::<u64>();
+            if usage <= max_bytes {
+                break;
+            }
+            let Some(idx) = kept
+                .iter()
+                .position(|(_, v, _)| !active_images.contains(v["image"].as_str().unwrap_or_default()))
+            else {
+                break;
+            };
+            let (path, v, _) = kept.remove(idx);
+            if fs::remove_file(&path).is_ok() {
                 removed_manifests += 1;
+                if let Some(img) = v["image"].as_str() {
+                    removed_images.insert(img.to_string());
+                }
+            }
+        }
+    }
+
+    let mut keep_layers = std::collections::HashSet::new();
+    let mut keep_blobs = std::collections::HashSet::new();
+    for (_, v, _) in &kept {
+        if let Some(hex) = v["config_digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
+            keep_blobs.insert(hex.to_string());
+        }
+        for d in v["layers"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(hex) = d.strip_prefix("sha256:") {
+                keep_layers.insert(hex.to_string());
+                keep_blobs.insert(hex.to_string());
             }
         }
     }
@@ -1591,8 +1728,26 @@ fn prune_oci_images(store_root: &Path, active_images: &std::collections::HashSet
     if let Ok(entries) = fs::read_dir(store_root.join("blobs").join("sha256")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.contains(".tmp.") && !keep_blobs.contains(&name) && fs::remove_file(entry.path()).is_ok() {
+            if !name.contains(".tmp.")
+                && !name.ends_with(".part")
+                && !keep_blobs.contains(&name)
+                && fs::remove_file(entry.path()).is_ok()
+            {
                 removed_blobs += 1;
+            }
+        }
+    }
+
+    // Sweep stale project `image-access` markers belonging to evicted images so a
+    // future pull re-verifies registry credentials cleanly.
+    if !removed_images.is_empty() {
+        if let Ok(entries) = fs::read_dir(access_dir) {
+            for entry in entries.flatten() {
+                if let Ok(img) = fs::read_to_string(entry.path()) {
+                    if removed_images.contains(img.trim()) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
             }
         }
     }
@@ -1601,12 +1756,34 @@ fn prune_oci_images(store_root: &Path, active_images: &std::collections::HashSet
 }
 
 async fn image_gc_loop(agent: Arc<Agent>) {
-    if agent.cli.image_gc_hours == 0 {
+    if agent.cli.image_gc_hours == 0 && agent.cli.image_store_max_gb == 0 {
         return;
     }
-    let min_age = Duration::from_secs(agent.cli.image_gc_hours * 3600);
+    let min_age = if agent.cli.image_gc_hours == 0 {
+        Duration::from_secs(u64::MAX / 2)
+    } else {
+        Duration::from_secs(agent.cli.image_gc_hours * 3600)
+    };
+    let max_bytes = agent.cli.image_store_max_gb.saturating_mul(1024 * 1024 * 1024);
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
+        if agent.cli.runtime == "podman" && agent.cli.image_gc_hours > 0 {
+            let _ = tokio::process::Command::new(&agent.cli.podman)
+                .args([
+                    "image",
+                    "prune",
+                    "--all",
+                    "--force",
+                    "--filter",
+                    &format!("until={}h", agent.cli.image_gc_hours),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            continue;
+        }
         let active: std::collections::HashSet<String> = agent
             .desired
             .lock()
@@ -1616,9 +1793,12 @@ async fn image_gc_loop(agent: Arc<Agent>) {
             .map(|p| p.image.clone())
             .collect();
         let store_root = agent.cli.state_dir.join("images");
-        let (m, l, b) = tokio::task::spawn_blocking(move || prune_oci_images(&store_root, &active, min_age))
-            .await
-            .unwrap_or((0, 0, 0));
+        let access_dir = agent.cli.state_dir.join("image-access");
+        let (m, l, b) = tokio::task::spawn_blocking(move || {
+            prune_oci_images(&store_root, &access_dir, &active, min_age, max_bytes)
+        })
+        .await
+        .unwrap_or((0, 0, 0));
         if m > 0 || l > 0 || b > 0 {
             eprintln!("fyrtal-agent: image GC removed {m} manifests, {l} layers, {b} blobs");
         }

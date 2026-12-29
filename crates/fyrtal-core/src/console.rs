@@ -27,6 +27,7 @@ use crate::api::AppState;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RENEW_BEFORE: i64 = 30 * 24 * 3600;
+const STORED_SYNC_EVERY: Duration = Duration::from_secs(60);
 const KEY_CONTEXT: &str = "console-key";
 
 /// The console listener's current certificate; empty until the first one is issued.
@@ -103,6 +104,80 @@ fn install(state: &AppState, cert: &str, key: &str) -> Result<()> {
     let built = Arc::new(config(cert, key)?);
     *state.console_tls.write().map_err(|_| anyhow!("console state is poisoned"))? = Some(built);
     Ok(())
+}
+
+/// Applies a stored console certificate to `slot` when it matches `expected_host`,
+/// is unexpired at `now`, and differs from `last_cert` (or `slot` is still empty).
+/// Returns `Ok(true)` when a new TLS configuration was installed.
+fn apply_stored_cert(
+    slot: &Slot,
+    last_cert: &mut Option<String>,
+    expected_host: &str,
+    stored_name: Option<&str>,
+    stored_cert: Option<&str>,
+    stored_key: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    let (Some(name), Some(cert), Some(key)) = (stored_name, stored_cert, stored_key) else {
+        return Ok(false);
+    };
+    if name != expected_host {
+        return Ok(false);
+    }
+    let loaded = slot.read().map(|g| g.is_some()).unwrap_or(false);
+    if loaded && last_cert.as_deref() == Some(cert) {
+        return Ok(false);
+    }
+    let end = match fyrtal_pki::not_after(cert) {
+        Ok(ts) => ts,
+        Err(_) => return Ok(false),
+    };
+    if end <= now {
+        return Ok(false);
+    }
+    let built = Arc::new(config(cert, key)?);
+    *slot.write().map_err(|_| anyhow!("console state is poisoned"))? = Some(built);
+    *last_cert = Some(cert.to_string());
+    Ok(true)
+}
+
+/// Read-only reload of the stored console TLS certificate from PostgreSQL.
+/// Used by every replica (including passive HA replicas that do not run ACME
+/// issuance) so they load the current certificate on startup and pick up
+/// renewals performed by the active leader.
+pub async fn sync_stored(state: &AppState, last_cert: &mut Option<String>) -> Result<bool> {
+    let Some(hostname) = state.console_hostname.as_deref() else {
+        return Ok(false);
+    };
+    let rows = sqlx::query("SELECT key, value FROM platform WHERE key IN ('console_cert', 'console_key', 'console_name')")
+        .fetch_all(&state.pool)
+        .await?;
+    let get = |k: &str| rows.iter().find(|r| r.get::<String, _>("key") == k).map(|r| r.get::<String, _>("value"));
+    let (Some(cert), Some(sealed), Some(name)) = (get("console_cert"), get("console_key"), get("console_name")) else {
+        return Ok(false);
+    };
+    if name != hostname {
+        return Ok(false);
+    }
+    let loaded = state.console_tls.read().map(|g| g.is_some()).unwrap_or(false);
+    if loaded && last_cert.as_deref() == Some(cert.as_str()) {
+        return Ok(false);
+    }
+    let key = String::from_utf8(state.master.open(&sealed, KEY_CONTEXT)?)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    apply_stored_cert(&state.console_tls, last_cert, hostname, Some(&name), Some(&cert), Some(&key), now)
+}
+
+/// Periodically reloads the stored console certificate on every replica so
+/// passive HA replicas always serve a valid, up-to-date certificate.
+pub async fn watch_stored(state: AppState) {
+    let mut last_cert: Option<String> = None;
+    loop {
+        if let Err(e) = sync_stored(&state, &mut last_cert).await {
+            eprintln!("fyrtal-control: console certificate reload failed: {e:#}");
+        }
+        tokio::time::sleep(STORED_SYNC_EVERY).await;
+    }
 }
 
 async fn hsts(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -186,5 +261,35 @@ mod tests {
         assert!(config(&leaf.cert_pem, &leaf.key_pem).is_ok());
         let other = fyrtal_pki::issue_server(&ca, &["other.example.com".to_string()], Duration::from_secs(3600)).unwrap();
         assert!(config(&leaf.cert_pem, &other.key_pem).is_err(), "a key that does not match is refused");
+    }
+
+    #[test]
+    fn stored_cert_sync_loads_rotates_and_skips_unchanged_mismatched_or_expired() {
+        let ca = fyrtal_pki::create_ca("test").unwrap();
+        let host = "console.example.com";
+        let cert_a = fyrtal_pki::issue_server(&ca, &[host.to_string()], Duration::from_secs(7200)).unwrap();
+        let cert_b = fyrtal_pki::issue_server(&ca, &[host.to_string()], Duration::from_secs(7200)).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let slot: Slot = Arc::new(RwLock::new(None));
+        let mut last = None;
+
+        // Mismatched hostname is ignored.
+        assert!(!apply_stored_cert(&slot, &mut last, host, Some("other.example.com"), Some(&cert_a.cert_pem), Some(&cert_a.key_pem), now).unwrap());
+        assert!(slot.read().unwrap().is_none());
+
+        // Expired certificate (simulated by now far in the future) is ignored.
+        assert!(!apply_stored_cert(&slot, &mut last, host, Some(host), Some(&cert_a.cert_pem), Some(&cert_a.key_pem), now + 100_000).unwrap());
+        assert!(slot.read().unwrap().is_none());
+
+        // Valid cert A populates the slot.
+        assert!(apply_stored_cert(&slot, &mut last, host, Some(host), Some(&cert_a.cert_pem), Some(&cert_a.key_pem), now).unwrap());
+        assert!(slot.read().unwrap().is_some());
+
+        // Repeating cert A is a no-op.
+        assert!(!apply_stored_cert(&slot, &mut last, host, Some(host), Some(&cert_a.cert_pem), Some(&cert_a.key_pem), now).unwrap());
+
+        // Rotating to cert B replaces the slot.
+        assert!(apply_stored_cert(&slot, &mut last, host, Some(host), Some(&cert_b.cert_pem), Some(&cert_b.key_pem), now).unwrap());
+        assert_eq!(last.as_deref(), Some(cert_b.cert_pem.as_str()));
     }
 }

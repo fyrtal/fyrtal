@@ -76,6 +76,24 @@ enum Cmd {
         /// Content-addressed OCI image store (for direct OCI runtimes)
         #[arg(long, env = "FYRTAL_IMAGE_STORE")]
         image_store: Option<PathBuf>,
+        /// Registry pull-through mirrors (`docker.io=https://mirror.gcr.io`), comma-separated
+        #[arg(long, env = "FYRTAL_REGISTRY_MIRRORS", value_delimiter = ',')]
+        registry_mirror: Vec<String>,
+        /// Peer host blob cache URLs (`https://[fd00::2]:7446`), comma-separated
+        #[arg(long, env = "FYRTAL_BLOB_PEERS", value_delimiter = ',')]
+        blob_peer: Vec<String>,
+        /// Platform CA PEM used to authenticate peer blob cache hosts over mTLS
+        #[arg(long, env = "FYRTAL_BLOB_PEER_CA")]
+        blob_peer_ca: Option<PathBuf>,
+        /// Host certificate PEM used for mTLS peer blob cache requests
+        #[arg(long, env = "FYRTAL_BLOB_PEER_CERT")]
+        blob_peer_cert: Option<PathBuf>,
+        /// Host private key PEM used for mTLS peer blob cache requests
+        #[arg(long, env = "FYRTAL_BLOB_PEER_KEY")]
+        blob_peer_key: Option<PathBuf>,
+        /// Allow private/loopback registry hosts and auth realms (development only)
+        #[arg(long, env = "FYRTAL_ALLOW_PRIVATE_REGISTRIES")]
+        allow_private_registries: bool,
         /// Optional btrfs directory for quota-capped writable container rootfs overlays
         #[arg(long, env = "FYRTAL_ROOTFS_POOL")]
         rootfs_pool: Option<PathBuf>,
@@ -185,6 +203,12 @@ async fn run(cli: Cli) -> ExitCode {
             podman,
             oci_bin,
             image_store,
+            registry_mirror,
+            blob_peer,
+            blob_peer_ca,
+            blob_peer_cert,
+            blob_peer_key,
+            allow_private_registries,
             rootfs_pool,
             rootfs_max_mb,
             io_max_mbps,
@@ -208,6 +232,27 @@ async fn run(cli: Cli) -> ExitCode {
                             .parent()
                             .unwrap_or(&runtime_dir)
                             .join("oci");
+                        let mirrors = match fyrtal_spec::pod::parse_registry_mirrors(&registry_mirror) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!("fyrtal-supervisor: error: {e:#}");
+                                return ExitCode::from(1);
+                            }
+                        };
+                        let peer_urls: Vec<String> = blob_peer
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let store_opts = image::StoreOptions {
+                            mirrors,
+                            peer_urls,
+                            peer_ca_pem: blob_peer_ca,
+                            peer_cert_pem: blob_peer_cert,
+                            peer_key_pem: blob_peer_key,
+                            allow_private_registries,
+                            ..Default::default()
+                        };
                         Arc::new(OciRuntime::new(OciConfig {
                             bin: oci_bin.unwrap_or_else(|| runtime_kind.clone()),
                             image_store: store_dir,
@@ -219,6 +264,7 @@ async fn run(cli: Cli) -> ExitCode {
                             io_max_iops,
                             userns: !no_userns,
                             dns: dns_clean,
+                            store_opts,
                         }))
                     }
                     other => {

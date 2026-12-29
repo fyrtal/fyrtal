@@ -5,15 +5,20 @@
 //! like secrets: the password can be written and replaced, never read back,
 //! and is opened only in the answer to the host that pulls the image.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use fyrtal_spec::pod::{canonical_registry, ParsedImageRef};
+use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 
 use crate::api::{project_id, user, ApiError, ApiResult, AppState, OWNER, READ, WRITE};
-use crate::{db, deploy};
+use crate::{db, deploy, outbound};
 
 /// A registry is named the way image references name it: a host, optionally with a port.
 fn is_server(server: &str) -> bool {
@@ -57,6 +62,7 @@ pub async fn put(
     if !is_server(&server) {
         return Err(bad("a registry is named like ghcr.io or registry.example.com:5000"));
     }
+    let server = canonical_registry(&server).to_string();
     let unusable = |v: &str| v.is_empty() || v.len() > 4096 || v.chars().any(char::is_control);
     // The two are joined with a colon when they are presented to the registry.
     if unusable(&body.username) || unusable(&body.password) || body.username.contains(':') {
@@ -136,6 +142,7 @@ pub async fn delete(
 ) -> ApiResult<Json<Value>> {
     let (actor, org) = user(&state, &headers, OWNER).await?;
     let project = project_id(&state, org, &name).await?;
+    let server = canonical_registry(&server).to_string();
     let mut tx = state.pool.begin().await?;
     let deleted = sqlx::query("DELETE FROM registries WHERE project_id = $1 AND server = $2")
         .bind(project)
@@ -151,6 +158,230 @@ pub async fn delete(
     tx.commit().await?;
     state.changed.notify_waiters();
     Ok(Json(json!({ "project": name, "registry": server, "deleted": true })))
+}
+
+const ACCEPT_MANIFESTS: &str = concat!(
+    "application/vnd.oci.image.index.v1+json, ",
+    "application/vnd.docker.distribution.manifest.list.v2+json, ",
+    "application/vnd.oci.image.manifest.v1+json, ",
+    "application/vnd.docker.distribution.manifest.v2+json"
+);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveRequest {
+    image: String,
+}
+
+fn parse_bearer(header: &str) -> Option<HashMap<String, String>> {
+    let rest = header
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| header.trim().strip_prefix("bearer "))?;
+    let mut map = HashMap::new();
+    let mut s = rest.trim();
+    while !s.is_empty() {
+        let eq = s.find('=')?;
+        let key = s[..eq].trim().to_ascii_lowercase();
+        s = &s[eq + 1..];
+        let val = if let Some(after_quote) = s.strip_prefix('"') {
+            let end = after_quote.find('"')?;
+            let v = after_quote[..end].to_string();
+            s = after_quote[end + 1..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+            v
+        } else {
+            let end = s.find(',').unwrap_or(s.len());
+            let v = s[..end].trim().to_string();
+            s = s[end..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+            v
+        };
+        map.insert(key, val);
+    }
+    map.contains_key("realm").then_some(map)
+}
+
+/// Resolves an OCI image reference to its immutable `@sha256:...` digest and
+/// available platforms using the project's stored registry credentials.
+///
+/// Useful for pre-deploy credential checks and deterministic digest pinning in CI.
+pub async fn resolve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<ResolveRequest>,
+) -> ApiResult<Json<Value>> {
+    let (_, org) = user(&state, &headers, READ).await?;
+    let parsed = ParsedImageRef::parse(&body.image)
+        .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e}")))?;
+
+    // Look up project credentials for this canonical registry if the project exists.
+    let creds: Option<(String, String)> = match project_id(&state, org, &name).await {
+        Ok(pid) => {
+            let row = sqlx::query("SELECT username, password FROM registries WHERE project_id = $1 AND server = $2")
+                .bind(pid)
+                .bind(&parsed.auth_server)
+                .fetch_optional(&state.pool)
+                .await?;
+            match row {
+                Some(r) => {
+                    let sealed_key: String = sqlx::query("SELECT secret_key FROM projects WHERE id = $1")
+                        .bind(pid)
+                        .fetch_one(&state.pool)
+                        .await?
+                        .get(0);
+                    let key = deploy::open_project_key(&state, pid, &sealed_key)?;
+                    let pw = key
+                        .open(
+                            &r.get::<String, _>("password"),
+                            &deploy::registry_context(pid, &parsed.auth_server),
+                        )
+                        .and_then(|b| Ok(String::from_utf8(b)?))
+                        .map_err(|e| {
+                            eprintln!("fyrtal-control: cannot open registry password: {e:#}");
+                            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                        })?;
+                    Some((r.get("username"), pw))
+                }
+                None => None,
+            }
+        }
+        Err(_) => None,
+    };
+
+    let manifest_url = format!(
+        "{}/v2/{}/manifests/{}",
+        parsed.base_url(),
+        parsed.repository,
+        parsed.reference
+    );
+    let client = outbound::client_for(&manifest_url, Duration::from_secs(15))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+
+    let mut token: Option<String> = None;
+    let mut final_resp = None;
+    for attempt in 0..2 {
+        let mut req = client.get(&manifest_url).header(ACCEPT, ACCEPT_MANIFESTS);
+        if let Some(t) = token.as_deref() {
+            req = req.header(AUTHORIZATION, format!("Bearer {t}"));
+        } else if attempt == 0 {
+            if let Some((u, p)) = &creds {
+                req = req.basic_auth(u, Some(p));
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("cannot reach {}: {e}", parsed.auth_server)))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            if let Some(hdr) = resp.headers().get(WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()) {
+                if let Some(params) = parse_bearer(hdr) {
+                    let realm = &params["realm"];
+                    let token_client = outbound::client_for(realm, Duration::from_secs(10))
+                        .await
+                        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("unsafe registry auth realm: {e}")))?;
+                    let mut q = Vec::new();
+                    if let Some(s) = params.get("service") {
+                        q.push(("service", s.as_str()));
+                    }
+                    if let Some(sc) = params.get("scope") {
+                        q.push(("scope", sc.as_str()));
+                    }
+                    let mut treq = token_client.get(realm).query(&q);
+                    if let Some((u, p)) = &creds {
+                        treq = treq.basic_auth(u, Some(p));
+                    }
+                    let tresp = treq.send().await.map_err(|e| {
+                        ApiError::new(StatusCode::BAD_GATEWAY, format!("registry auth failed: {e}"))
+                    })?;
+                    if tresp.status().is_success() {
+                        if let Ok(v) = tresp.json::<Value>().await {
+                            token = v["token"]
+                                .as_str()
+                                .or_else(|| v["access_token"].as_str())
+                                .map(str::to_string);
+                            if token.is_some() {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let resp = final_resp.ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "registry request failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = match status {
+            reqwest::StatusCode::UNAUTHORIZED => format!(
+                "registry {} rejected credentials (401); check the project's credentials for {}",
+                parsed.auth_server, parsed.auth_server
+            ),
+            reqwest::StatusCode::FORBIDDEN => {
+                format!("registry {} denied pull permission (403)", parsed.auth_server)
+            }
+            reqwest::StatusCode::NOT_FOUND => format!("image {:?} was not found (404)", body.image),
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                format!("registry {} rate-limited the request (429)", parsed.auth_server)
+            }
+            other => format!("registry {} returned {other}", parsed.auth_server),
+        };
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, msg));
+    }
+
+    let header_digest = resp
+        .headers()
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("reading manifest failed: {e}")))?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "registry manifest exceeds 4 MiB"));
+    }
+    let computed = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(&bytes);
+        format!("sha256:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    };
+    let digest = header_digest.unwrap_or(computed);
+    let manifest: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "registry returned invalid OCI manifest JSON"))?;
+
+    let platforms: Vec<String> = manifest["manifests"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let os = m["platform"]["os"].as_str()?;
+                    let arch = m["platform"]["architecture"].as_str()?;
+                    (os != "unknown").then(|| format!("{os}/{arch}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let pinned = if parsed.auth_server == "docker.io" {
+        format!("docker.io/{}@{digest}", parsed.repository)
+    } else {
+        format!("{}/{}@{digest}", parsed.registry_host, parsed.repository)
+    };
+
+    Ok(Json(json!({
+        "image": body.image,
+        "registry": parsed.auth_server,
+        "repository": parsed.repository,
+        "reference": parsed.reference,
+        "digest": digest,
+        "pinned": pinned,
+        "authenticated": creds.is_some(),
+        "platforms": platforms,
+    })))
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ pub fn needed(method: &Method, path: &str) -> &'static str {
     let owner_only = ["/terminal", "/exec", "/restore", "/promote", "/query", "/clone", "/cancel-query"];
     if *method == Method::DELETE
         || path.ends_with("/credentials")
+        || path.ends_with("/backup-key")
         || (*method == Method::POST && owner_only.iter().any(|end| path.ends_with(end)))
     {
         "owner"
@@ -209,6 +210,8 @@ mod tests {
         assert_eq!(needed(&Method::POST, "/v1/projects/shop/pods/web-1/exec"), "owner");
         assert_eq!(needed(&Method::POST, "/v1/projects/shop/volumes/main/restore"), "owner");
         assert_eq!(needed(&Method::DELETE, "/v1/projects/shop/secrets/KEY"), "owner");
+        assert_eq!(needed(&Method::GET, "/v1/projects/shop/databases/main/credentials"), "owner");
+        assert_eq!(needed(&Method::GET, "/v1/projects/shop/databases/main/backup-key"), "owner");
     }
 
     #[test]

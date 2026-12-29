@@ -8,7 +8,7 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 - **Recovery is a copy, not a switch-over.** Restoring from the bucket, including to a second in the past, restores a copy beside the database and swaps it in. A large database takes as long as a dump and a restore take, and needs the space twice meanwhile; there is no standby to fail over to.
 - **The last minute may be missing.** The log goes to the bucket when a part of it is full, and at least once a minute.
 - **Redis is not restored from the bucket.** Its dumps are there, but bringing one back is by hand; Redis is put back from its volume's snapshots.
-- **No download of a database dump** from the console. `fyrtal-dbtool` with the bucket's settings and the key fetches and decrypts any backup.
+- **No download of a database dump** from the console. Use `fyrtal db dump` from the CLI, or `fyrtal-dbtool` with the bucket's settings and key to fetch and decrypt an S3 backup.
 - **Services with volumes are pinned to one host.** Ordinary services can attach a persistent btrfs volume (`volume: { mount, size }`), which pins them to `replicas: 0` or `1` on the volume's host. Services without a volume lose their container filesystem on restart or deploy.
 - **PostgreSQL, Redis and SQLite only.** Other stores can run as plain services, without a volume, which means without keeping their data.
 
@@ -23,7 +23,7 @@ Fyrtal is young. This page lists what is missing or limited, so that you find ou
 - **Images are pulled, never built.** Your pipeline builds and pushes; Fyrtal runs the result.
 - **One container per pod, one port per service.** A second process belongs in a second service.
 - **Config and secret files are size-bounded.** Services can mount read-only `files` (up to 256 KiB per service) and `secretFiles` from `spec.secrets`, but not arbitrary host paths.
-- **No preview environments** per branch or pull request.
+- **Preview environments are CLI-driven.** Ephemeral branch/PR preview projects are created and torn down via `fyrtal preview up` / `fyrtal preview down` (e.g. from CI) rather than automatically by a built-in GitHub App.
 - **Jobs may run more than once.** If the machinery restarts in the middle of a run, the job is started again. Write jobs so that a second run does no harm.
 
 ## Network

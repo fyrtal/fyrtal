@@ -609,6 +609,21 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Resolves a stateless 20-byte Fyrtal SCID to a live backend socket address.
+/// Checks `backend_for_ip` under the current key before falling back to
+/// `previous_key`, since `decode_scid` returns a masked IPv6 address for any key.
+fn resolve_scid_backend(table: &crate::table::Table, dcid: &[u8]) -> Option<SocketAddr> {
+    let key = table.key()?;
+    decode_scid(dcid, key)
+        .and_then(|pod_ip| table.backend_for_ip(pod_ip))
+        .or_else(|| {
+            table
+                .previous_key()
+                .and_then(|prev| decode_scid(dcid, prev))
+                .and_then(|pod_ip| table.backend_for_ip(pod_ip))
+        })
+}
+
 /// Runs one HTTP/3 QUIC pass-through worker on `public_sock` until `shutdown` triggers.
 pub async fn serve_quic_shared(
     public_sock: UdpSocket,
@@ -657,16 +672,12 @@ pub async fn serve_quic_shared(
                 // 1. Fast path: stateless 20-byte Fyrtal SCID (Handshake / 1-RTT / migration).
                 // Try current key first, then previous key during rotation overlap.
                 if let Some(dcid) = peek_dcid(pkt) {
-                    let decoded_ip = decode_scid(dcid, key)
-                        .or_else(|| table.previous_key().and_then(|prev| decode_scid(dcid, prev)));
-                    if let Some(pod_ip) = decoded_ip {
-                        if let Some(backend) = table.backend_for_ip(pod_ip) {
-                            let wrapped = wrap_envelope(client, key, now_secs(), pkt);
-                            if backend_sock.send_to(&wrapped, backend).await.is_ok() {
-                                stats::add(&STATS.quic_forwarded, 1);
-                            }
-                            continue;
+                    if let Some(backend) = resolve_scid_backend(&table, dcid) {
+                        let wrapped = wrap_envelope(client, key, now_secs(), pkt);
+                        if backend_sock.send_to(&wrapped, backend).await.is_ok() {
+                            stats::add(&STATS.quic_forwarded, 1);
                         }
+                        continue;
                     }
                     // 2. Cached client-chosen Initial DCID (follow-up packets before SCID switch).
                     if let Some(backend) = dcid_cache.get(dcid) {
@@ -965,5 +976,35 @@ mod tests {
         assert!(!lim.allow(ip), "burst exhausted should drop");
         // Another IP is unaffected.
         assert!(lim.allow("203.0.113.6".parse().unwrap()));
+    }
+
+    #[test]
+    fn scid_resolution_falls_back_to_previous_key_during_rotation() {
+        let key_old = [0x11u8; 32];
+        let key_new = [0x22u8; 32];
+        let key_other = [0x33u8; 32];
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let pod_ip: Ipv6Addr = "fd00:1234::42".parse().unwrap();
+        let expected: SocketAddr = "[fd00:1234::42]:8443".parse().unwrap();
+        let json = format!(
+            r#"{{
+                "key": "{}",
+                "previous_key": "{}",
+                "routes": {{ "shop.example": ["[fd00:1234::42]:8443"] }}
+            }}"#,
+            hex(&key_new),
+            hex(&key_old)
+        );
+        let table = crate::table::Table::parse(json.as_bytes()).unwrap();
+
+        let scid_new = encode_scid(pod_ip, [1, 2, 3], &key_new);
+        let scid_old = encode_scid(pod_ip, [4, 5, 6], &key_old);
+        let scid_wrong = encode_scid(pod_ip, [7, 8, 9], &key_other);
+        let scid_unknown_pod = encode_scid("fd00:1234::99".parse().unwrap(), [1, 2, 3], &key_new);
+
+        assert_eq!(resolve_scid_backend(&table, &scid_new), Some(expected));
+        assert_eq!(resolve_scid_backend(&table, &scid_old), Some(expected));
+        assert_eq!(resolve_scid_backend(&table, &scid_wrong), None);
+        assert_eq!(resolve_scid_backend(&table, &scid_unknown_pod), None);
     }
 }

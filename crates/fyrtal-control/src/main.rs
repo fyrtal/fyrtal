@@ -288,6 +288,8 @@ async fn main() -> Result<()> {
         tokio::spawn(acme_dns::serve(udp, tcp, state.pool.clone(), zone.to_string()));
     }
     if state.console_hostname.is_some() {
+        let _ = console::sync_stored(&state, &mut None).await;
+        tokio::spawn(console::watch_stored(state.clone()));
         let tls = tokio::net::TcpListener::bind(cli.console_listen)
             .await
             .with_context(|| format!("listening on {}", cli.console_listen))?;

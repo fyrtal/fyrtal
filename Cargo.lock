@@ -1046,10 +1046,13 @@ dependencies = [
  "fyrtal-spec",
  "libc",
  "reqwest",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

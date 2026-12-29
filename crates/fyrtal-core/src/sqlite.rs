@@ -101,8 +101,11 @@ pub fn execute(sql: &str) -> serde_json::Value {
     serde_json::json!({ "type": "execute", "stmt": { "sql": sql } })
 }
 
+/// Column names, stringified row values, and affected-row count from one SQLite statement.
+pub type QueryRows = (Vec<String>, Vec<Vec<String>>, u64);
+
 /// The rows of a result, or the error the server gave for it.
-pub fn rows_of(result: &serde_json::Value) -> Result<(Vec<String>, Vec<Vec<String>>, u64), String> {
+pub fn rows_of(result: &serde_json::Value) -> Result<QueryRows, String> {
     if result["type"] != "ok" {
         return Err(result["error"]["message"].as_str().unwrap_or("the statement failed").to_string());
     }

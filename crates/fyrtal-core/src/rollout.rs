@@ -19,6 +19,7 @@
 //!
 //! A deploy that fails leaves the pods that were serving in place.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use fyrtal_spec::app::Application;
@@ -780,7 +781,8 @@ pub async fn end(tx: &mut Tx<'_>, state: &AppState, deploy: i64, project: Uuid, 
         // Restore the project's previous revision, reservation, hostnames, volumes, and schedules
         // so failed deploys never corrupt billing, placement, or routing.
         let snap = sqlx::query(
-            "SELECT d.prev_host_id, d.prev_revision, d.prev_cpu, d.prev_memory_mb, d.prev_volume_mb, d.prev_placement, p.name
+            "SELECT d.prev_host_id, d.prev_revision, d.prev_cpu, d.prev_memory_mb, d.prev_volume_mb,
+                    d.prev_placement, d.prev_volume_overrides, p.name, p.volume_overrides
              FROM deploys d JOIN projects p ON p.id = d.project_id WHERE d.id = $1",
         )
         .bind(deploy)
@@ -793,9 +795,14 @@ pub async fn end(tx: &mut Tx<'_>, state: &AppState, deploy: i64, project: Uuid, 
                 let prev_mem: i64 = s.get::<Option<i64>, _>("prev_memory_mb").unwrap_or(0);
                 let prev_vol: i64 = s.get::<Option<i64>, _>("prev_volume_mb").unwrap_or(0);
                 let prev_placement: i32 = s.get::<Option<i32>, _>("prev_placement").unwrap_or(0);
+                let prev_overrides_val: Value = s
+                    .get::<Option<Value>, _>("prev_volume_overrides")
+                    .unwrap_or_else(|| s.get("volume_overrides"));
                 let proj_name: String = s.get("name");
                 sqlx::query(
-                    "UPDATE projects SET host_id = $2, revision = $3, cpu = $4, memory_mb = $5, volume_mb = $6, placement = $7 WHERE id = $1",
+                    "UPDATE projects SET host_id = $2, revision = $3, cpu = $4, memory_mb = $5,
+                                         volume_mb = $6, placement = $7, volume_overrides = $8
+                     WHERE id = $1",
                 )
                 .bind(project)
                 .bind(prev_host)
@@ -804,6 +811,7 @@ pub async fn end(tx: &mut Tx<'_>, state: &AppState, deploy: i64, project: Uuid, 
                 .bind(prev_mem)
                 .bind(prev_vol)
                 .bind(prev_placement)
+                .bind(&prev_overrides_val)
                 .execute(&mut **tx)
                 .await?;
                 if prev_rev > 0 {
@@ -818,12 +826,9 @@ pub async fn end(tx: &mut Tx<'_>, state: &AppState, deploy: i64, project: Uuid, 
                         let _ = deploy::sync_buckets(tx, state, project, &app).await;
                         let _ = crate::scheduler::sync(tx, project, &app).await;
                         let salt = project.to_string();
-                        let versions = deploy::secret_versions(tx, project).await?;
-                        let attached: Vec<String> = app
-                            .pods(&salt, prev_placement, &versions)
-                            .into_iter()
-                            .filter_map(|t| t.volume.map(|v| v.id))
-                            .collect();
+                        let volume_overrides: BTreeMap<String, String> =
+                            serde_json::from_value(prev_overrides_val).unwrap_or_default();
+                        let attached = app.declared_volume_ids_with_overrides(&salt, &volume_overrides);
                         sqlx::query("UPDATE volumes SET state = CASE WHEN id = ANY($2) THEN 'attached' ELSE 'detached' END WHERE project_id = $1")
                             .bind(project)
                             .bind(&attached)

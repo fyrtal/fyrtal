@@ -66,8 +66,8 @@ function requireValidName(name) {
   }
 }
 
-const KIND_OF = { services: 'service', jobs: 'job', databases: 'database', buckets: 'bucket' };
-const SECTION_OF = { service: 'services', job: 'jobs', database: 'databases', bucket: 'buckets' };
+const KIND_OF = { services: 'service', jobs: 'job', databases: 'database', buckets: 'bucket', functions: 'function' };
+const SECTION_OF = { service: 'services', job: 'jobs', database: 'databases', bucket: 'buckets', function: 'functions' };
 
 const EDIT_TEXT = 'edit the text instead';
 
@@ -1327,7 +1327,9 @@ export function setRoute(text, hostname, pathPrefix, serviceName) {
   const m = doc.model;
   if (!remove) {
     const target = findResource(doc, String(serviceName));
-    if (target.kind !== 'service') throw new Error(`${where(target)} is not a service; routes must target a service`);
+    if (target.kind !== 'service' && target.kind !== 'function') {
+      throw new Error(`${where(target)} is not a service or function; routes must target a service or function`);
+    }
   }
   const step = m.step;
   const writtenHost = emitString(host);
@@ -1464,7 +1466,7 @@ export function removeResource(text, name) {
       refresh(doc);
     }
   }
-  if (res.kind === 'service') {
+  if (res.kind === 'service' || res.kind === 'function') {
     for (let guard = 0; guard < 500; guard++) {
       const hit = findRouteRefs(doc, name)[0];
       if (!hit) break;
@@ -1533,7 +1535,7 @@ export function renameResource(text, oldName, newName) {
       refresh(doc);
     }
   }
-  if (res.kind === 'service') {
+  if (res.kind === 'service' || res.kind === 'function') {
     for (const hit of findRouteRefs(doc, oldName)) {
       replaceValue(doc, hit.pathEntry, written);
       refresh(doc);

@@ -1,6 +1,6 @@
 # Databases
 
-A database in the spec is one PostgreSQL or Redis server on a volume of its own:
+A database in the spec is a PostgreSQL, Redis, or SQLite (libSQL) server on a volume of its own:
 
 ```yaml
 databases:

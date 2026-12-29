@@ -32,6 +32,17 @@ Usage: host.sh --control-url URL --ca-file FILE --enroll-token TOKEN
                         crun removes podman/conmon and uses direct OCI with
                         per-pod user namespaces, hardened seccomp, and btrfs
                         rootfs quotas.
+  --registry-mirror SPEC
+                        Pull-through registry mirror(s), comma-separated
+                        (e.g. docker.io=https://mirror.gcr.io).
+  --blob-peer-listen ADDR
+                        Serve verified local OCI blobs over Platform CA mTLS
+                        to peer hosts (e.g. [::]:7446).
+  --blob-peers URLS     Comma-separated peer host blob cache URLs
+                        (e.g. https://[fd00::2]:7446).
+  --image-store-max-gb N
+                        Disk budget in GiB for direct OCI image store GC
+                        (default 20; 0 disables budget cap).
   --no-edge             Do not take public traffic on this host.
   --wasm                Install and enable the fyrtal-wasm serverless function
                         runtime on this host (<pod-prefix>::f000:1).
@@ -49,6 +60,7 @@ END
 
 control="" ca="" token="" zone="" prefix="" device="" pool_dir="" no_volumes=0
 name="" deny="" dns="" runtime="podman" with_edge=1 with_wasm=0 extra=""
+registry_mirror="" blob_peer_listen="" blob_peers="" image_store_max_gb=""
 with_firewall=0 ssh_port="22" ssh_from="" peer_prefix=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,6 +76,10 @@ while [ $# -gt 0 ]; do
     --pod-deny) [ $# -ge 2 ] || die "$1 needs a value"; deny="$2"; shift 2 ;;
     --pod-dns) [ $# -ge 2 ] || die "$1 needs a value"; dns="$2"; shift 2 ;;
     --runtime) [ $# -ge 2 ] || die "$1 needs a value"; runtime="$2"; shift 2 ;;
+    --registry-mirror) [ $# -ge 2 ] || die "$1 needs a value"; registry_mirror="$2"; shift 2 ;;
+    --blob-peer-listen) [ $# -ge 2 ] || die "$1 needs a value"; blob_peer_listen="$2"; shift 2 ;;
+    --blob-peers) [ $# -ge 2 ] || die "$1 needs a value"; blob_peers="$2"; shift 2 ;;
+    --image-store-max-gb) [ $# -ge 2 ] || die "$1 needs a value"; image_store_max_gb="$2"; shift 2 ;;
     --no-edge) with_edge=0; shift ;;
     --wasm) with_wasm=1; shift ;;
     --firewall) with_firewall=1; shift ;;
@@ -191,6 +207,10 @@ ${wasm_flag:+FYRTAL_WASM=$wasm_flag
 }${rootfs_pool:+FYRTAL_ROOTFS_POOL=$rootfs_pool
 }${deny:+FYRTAL_POD_DENY=$deny
 }${dns:+FYRTAL_POD_DNS=$dns
+}${registry_mirror:+FYRTAL_REGISTRY_MIRRORS=$registry_mirror
+}${blob_peer_listen:+FYRTAL_BLOB_PEER_LISTEN=$blob_peer_listen
+}${blob_peers:+FYRTAL_BLOB_PEERS=$blob_peers
+}${image_store_max_gb:+FYRTAL_IMAGE_STORE_MAX_GB=$image_store_max_gb
 }
 END
 

@@ -824,10 +824,7 @@ impl DataBindings {
 
 fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..pos])
             .context("invalid chunk size")?
             .split(';')

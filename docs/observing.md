@@ -52,7 +52,7 @@ scrape_configs:
 
 ```sh
 fyrtal proxy shop main                 # Forwarding 127.0.0.1:5432 to main …
-psql "postgres://app:…@127.0.0.1:5432/main"
+psql "postgres://app:…@127.0.0.1:5432/app"
 fyrtal proxy shop api --local 9000     # the service's port, on local port 9000
 fyrtal proxy shop api --port 9229      # another port of the pod, for a debugger
 ```
@@ -115,6 +115,24 @@ spec:
 - VictoriaLogs includes a built-in web UI at `/select/vmui`, so you can query logs without deploying Grafana.
 - Switching it on or off restarts nothing, and lines buffer on disk while the service is away.
 - To ship to an external VictoriaLogs instance instead, use `spec.logs.url` (pointing at `/insert/jsonline`) with `format: victorialogs` and an optional `tokenSecret`.
+
+## External log sinks
+
+To ship every pod's logs to a hosted or external collector (Grafana Cloud, Axiom, Better Stack, VictoriaLogs Cloud, an OTLP collector, or a webhook) instead of running one inside the project, configure `spec.logs.url`:
+
+```yaml
+spec:
+  secrets: [LOG_INGEST_TOKEN]
+  logs:
+    url: https://logs.example.com/insert/jsonline
+    format: victorialogs         # loki (default), victorialogs, otlp, or json
+    tokenSecret: LOG_INGEST_TOKEN
+    tokenHeader: Authorization   # optional; defaults to Authorization: Bearer <token>
+```
+
+- `url` must point to a public endpoint (private, loopback, link-local, and host-local addresses are refused, and HTTP redirects are not followed).
+- `loki` sends Loki's push JSON (`streams`), `victorialogs` sends newline-delimited JSON with `VL-Stream-Fields`, `otlp` sends OTLP/HTTP JSON (`resourceLogs`), and `json` sends `{"labels": {...}, "entries": [...]}`.
+- Like in-project sinks, lines buffer on disk when the endpoint is unreachable and resume from the saved offset.
 
 ## Metrics for Prometheus
 

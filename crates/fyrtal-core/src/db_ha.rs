@@ -541,6 +541,11 @@ async fn promote_replica(
         actor: &actor.name,
     };
     let placed = deploy::start_deploy(&mut tx, &state, &project, &name, &app, project.revision, request).await?;
+    sqlx::query("UPDATE deploys SET prev_volume_overrides = $2 WHERE id = $1")
+        .bind(placed.deploy)
+        .bind(serde_json::to_value(&existing_overrides).unwrap_or_else(|_| json!({})))
+        .execute(&mut *tx)
+        .await?;
     db::bump_for_project(&mut tx, project.id).await?;
     db::audit(
         &mut tx,

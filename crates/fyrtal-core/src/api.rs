@@ -136,6 +136,7 @@ pub fn router_with_extra(state: AppState, extra: Router<()>) -> Router {
             "/v1/projects/{name}/registries/{server}",
             axum::routing::put(crate::registries::put).delete(crate::registries::delete),
         )
+        .route("/v1/projects/{name}/images/resolve", axum::routing::post(crate::registries::resolve))
         .route("/v1/hosts", get(crate::hosts::list))
         .route("/v1/hosts/{host}/{action}", axum::routing::post(crate::hosts::act))
         .route("/v1/public-ca", get(public_ca))
@@ -248,6 +249,24 @@ impl Actor {
         match &self.projects {
             None => true,
             Some(allowed) => allowed.iter().any(|p| p == project),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(role: &str, agent: bool) -> Self {
+        Self {
+            token_id: Uuid::nil(),
+            name: if agent { "agent bot".into() } else { "dev@example.com".into() },
+            kind: "token".into(),
+            role: role.into(),
+            org_id: Some(Uuid::nil()),
+            org_name: "acme".into(),
+            operator: false,
+            project: None,
+            projects: None,
+            agent,
+            user_id: Some(Uuid::nil()),
+            session: false,
         }
     }
 }
@@ -1208,12 +1227,14 @@ async fn rollback_project(
         ApiError::with_problems(StatusCode::UNPROCESSABLE_ENTITY, format!("revision {target_revision} cannot be parsed"), e.0)
     })?;
     crate::rbac::allow(&actor, &crate::rbac::caps(&state, &actor).await?, &app.spec.environment, "developer")?;
-    if let Some(running) = deploy::current_spec(&mut tx, &project).await?.and_then(|text| Application::parse(&text).ok()) {
-        let problems = app.unsafe_database_changes(&running);
+    let running = deploy::current_spec(&mut tx, &project).await?.and_then(|text| Application::parse(&text).ok());
+    if let Some(running) = running.as_ref() {
+        let problems = app.unsafe_database_changes(running);
         if !problems.is_empty() {
             return Err(ApiError::with_problems(StatusCode::CONFLICT, "rolling back would make a database's data unusable", problems));
         }
     }
+    check_agent_rollback(&actor, &app, running.as_ref())?;
     let known = deploy::secret_versions(&mut tx, project.id).await?;
     let missing: Vec<String> = app
         .spec
@@ -1247,6 +1268,15 @@ async fn rollback_project(
         actor: &actor.name,
     };
     let placed = deploy::start_deploy(&mut tx, &state, &project, &name, &app, new_revision, request).await?;
+    sqlx::query(
+        "UPDATE pending_approvals
+         SET state = 'superseded', decided_by = $2, decided_at = now()
+         WHERE project_id = $1 AND state = 'pending'",
+    )
+    .bind(project.id)
+    .bind(&actor.name)
+    .execute(&mut *tx)
+    .await?;
     crate::scheduler::sync(&mut tx, project.id, &app).await?;
     db::bump_for_project(&mut tx, project.id).await?;
     db::audit(
@@ -1558,12 +1588,7 @@ pub(crate) async fn get_project(
     .map(|r| {
         let hostname: String = r.get("hostname");
         let kind: String = r.get("kind");
-        let acme_cname = state.acme_dns_zone.as_deref().filter(|_| kind == "own").map(|zone| {
-            json!({
-                "name": crate::acme_dns::challenge_name(&hostname),
-                "target": crate::acme_dns::target(zone, Some(id), &hostname),
-            })
-        });
+        let acme_cname = acme_cname_for(state.acme_dns_zone.as_deref(), id, &hostname, &kind);
         json!({
             "hostname": hostname,
             "service": r.get::<String, _>("service"),
@@ -2239,6 +2264,35 @@ async fn import_spec(State(state): State<AppState>, headers: HeaderMap, Json(bod
     })))
 }
 
+/// Prevents AI agent tokens from bypassing human approval via `/rollback` when
+/// rolling back removes a database or stateful volume present in the running spec.
+fn check_agent_rollback(actor: &Actor, target: &Application, running: Option<&Application>) -> ApiResult<()> {
+    if !actor.agent {
+        return Ok(());
+    }
+    if let Some(cur) = running {
+        let reasons = target.destructive_changes(cur);
+        if !reasons.is_empty() {
+            return Err(ApiError::with_problems(
+                StatusCode::FORBIDDEN,
+                "AI agent tokens cannot roll back when the rollback makes destructive changes; submit the spec through PUT /v1/projects/{name}/spec for human approval",
+                reasons,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Computes the DNS-01 ACME CNAME delegation record for custom project hostnames.
+fn acme_cname_for(acme_dns_zone: Option<&str>, project_id: Uuid, hostname: &str, kind: &str) -> Option<Value> {
+    acme_dns_zone.filter(|_| kind == "custom").map(|zone| {
+        json!({
+            "name": crate::acme_dns::challenge_name(hostname),
+            "target": crate::acme_dns::target(zone, Some(project_id), hostname),
+        })
+    })
+}
+
 /// The `fyrtal` command line for one system, as `fyrtal-<os>-<arch>`. A
 /// pipeline downloads it from the installation it deploys to, so the two
 /// always match. Needs no token: it is the same program for everyone.
@@ -2381,7 +2435,10 @@ async fn list_audit(
 
 #[cfg(test)]
 mod tests {
-    use super::cli_file_valid;
+    use super::{acme_cname_for, check_agent_rollback, cli_file_valid, Actor};
+    use axum::http::StatusCode;
+    use fyrtal_spec::app::Application;
+    use uuid::Uuid;
 
     #[test]
     fn cli_file_names_allow_cross_platform_and_reject_traversal() {
@@ -2396,5 +2453,67 @@ mod tests {
         assert!(!cli_file_valid("fyrtal-linux-amd64.sh"));
         assert!(!cli_file_valid("fyrtal-windows-amd64.exe.exe"));
         assert!(!cli_file_valid("other-linux-amd64"));
+    }
+
+    #[test]
+    fn acme_cname_is_returned_for_custom_hostnames_only() {
+        let pid = Uuid::nil();
+        let custom = acme_cname_for(Some("acme.example.com"), pid, "app.customer.org", "custom");
+        assert!(custom.is_some());
+        assert_eq!(custom.unwrap()["name"], "_acme-challenge.app.customer.org");
+        assert!(acme_cname_for(Some("acme.example.com"), pid, "web-shop.apps.example.com", "default").is_none());
+        assert!(acme_cname_for(None, pid, "app.customer.org", "custom").is_none());
+    }
+
+    #[test]
+    fn agent_rollback_blocks_destructive_changes_and_allows_safe_rollbacks() {
+        let running = Application::parse(
+            "apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: fsn1
+  services:
+    web: { image: ghcr.io/acme/web:2, port: 8080 }
+  databases:
+    main: { engine: postgres, storage: 10Gi }
+",
+        )
+        .unwrap();
+        let drops_db = Application::parse(
+            "apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: fsn1
+  services:
+    web: { image: ghcr.io/acme/web:1, port: 8080 }
+",
+        )
+        .unwrap();
+        let safe_prev = Application::parse(
+            "apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: fsn1
+  services:
+    web: { image: ghcr.io/acme/web:1, port: 8080 }
+  databases:
+    main: { engine: postgres, storage: 10Gi }
+",
+        )
+        .unwrap();
+
+        let agent = Actor::for_test("developer", true);
+        let human = Actor::for_test("developer", false);
+
+        let err = check_agent_rollback(&agent, &drops_db, Some(&running)).unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(check_agent_rollback(&agent, &safe_prev, Some(&running)).is_ok());
+        assert!(check_agent_rollback(&human, &drops_db, Some(&running)).is_ok());
     }
 }

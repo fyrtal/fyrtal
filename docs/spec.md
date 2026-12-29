@@ -54,7 +54,7 @@ The names of projects, services, jobs and databases are 1 to 30 characters of `a
 | `spec.routes` | no | Path-based public routing: `hostname -> { "/prefix": service }`. Longest path prefix wins; dispatched over project mTLS |
 | `spec.services` | no | Long-running programs |
 | `spec.jobs` | no | Programs that run to the end |
-| `spec.databases` | no | PostgreSQL and Redis with a volume |
+| `spec.databases` | no | PostgreSQL, Redis, and SQLite (libSQL) with a volume |
 | `spec.buckets` | no | S3-compatible object storage buckets (platform-managed or 3rd-party: AWS S3, Cloudflare R2, Hetzner Object Storage, B2, Scaleway, MinIO) |
 
 ## Services

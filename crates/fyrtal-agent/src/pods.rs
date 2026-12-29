@@ -321,10 +321,15 @@ impl Pods {
             .arg(&self.dir)
             .arg("--runtime-dir")
             .arg(&self.runtime_dir)
+            .arg("--runtime")
+            .arg(&self.runtime)
             .arg("--podman")
             .arg(&self.podman_bin);
         if let Some(pool) = &self.volume_pool {
             command.arg("--volume-pool").arg(pool);
+        }
+        if let Some(rootfs_pool) = &self.rootfs_pool {
+            command.arg("--rootfs-pool").arg(rootfs_pool);
         }
         if secrets_json.is_some() {
             command.arg("--secrets-stdin").stdin(Stdio::piped());

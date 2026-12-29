@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::api::{user, ApiError, ApiResult, AppState, READ, WRITE};
+use crate::api::{user, Actor, ApiError, ApiResult, AppState, READ, WRITE};
 use crate::{db, deploy};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -295,9 +295,29 @@ struct SyncResult {
     live_spec: Option<String>,
 }
 
+/// Prevents AI agent tokens (`fya_...`) from configuring, removing, or applying
+/// GitOps sources, which would otherwise bypass the human approval gate on
+/// destructive changes in `PUT /v1/projects/{name}/spec`.
+fn reject_agent(actor: &Actor, action: &str) -> ApiResult<()> {
+    if actor.agent {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("AI agent tokens cannot {action}; submit spec changes through PUT /v1/projects/{{name}}/spec so destructive changes go through human approval"),
+        ));
+    }
+    Ok(())
+}
+
 /// Fetches the Git spec for `project_id`, updates `gitops_sources`, and if
 /// `apply` is true and drift exists (or the last deploy failed), applies it.
-async fn sync_project(state: &AppState, project_id: Uuid, apply: bool, actor_name: &str, actor_token: Option<Uuid>) -> Result<SyncResult, ApiError> {
+async fn sync_project(
+    state: &AppState,
+    project_id: Uuid,
+    apply: bool,
+    actor_name: &str,
+    actor_token: Option<Uuid>,
+    actor: Option<&Actor>,
+) -> Result<SyncResult, ApiError> {
     let row = sqlx::query(
         "SELECT g.repo_url, g.branch, g.path, g.token_sealed, g.auto_sync,
                 p.org_id, p.name AS project_name, p.revision,
@@ -435,6 +455,11 @@ async fn sync_project(state: &AppState, project_id: Uuid, apply: bool, actor_nam
             last_spec: Some(fetched.spec),
             live_spec,
         });
+    }
+
+    if let Some(actor) = actor {
+        let caps = crate::rbac::caps(state, actor).await?;
+        crate::rbac::allow(actor, &caps, &app.spec.environment, "developer")?;
     }
 
     // Apply the new spec inside a project-locked transaction.
@@ -617,6 +642,15 @@ async fn sync_project(state: &AppState, project_id: Uuid, apply: bool, actor_nam
     };
 
     crate::scheduler::sync(&mut tx, project.id, &app).await?;
+    sqlx::query(
+        "UPDATE pending_approvals
+         SET state = 'superseded', decided_by = $2, decided_at = now()
+         WHERE project_id = $1 AND state = 'pending'",
+    )
+    .bind(project.id)
+    .bind(actor_name)
+    .execute(&mut *tx)
+    .await?;
     db::bump_for_project(&mut tx, project.id).await?;
     sqlx::query(
         "UPDATE gitops_sources
@@ -755,6 +789,7 @@ async fn put_source(
     Json(body): Json<PutSourceBody>,
 ) -> ApiResult<Json<Value>> {
     let (actor, org) = user(&state, &headers, WRITE).await?;
+    reject_agent(&actor, "configure GitOps sources")?;
     let repo_url = body.repo_url.trim().to_string();
     crate::outbound::check_url(&repo_url).map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     classify_repo(&repo_url).map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
@@ -868,6 +903,7 @@ async fn delete_source(
     Path(name): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let (actor, org) = user(&state, &headers, WRITE).await?;
+    reject_agent(&actor, "remove GitOps sources")?;
     let mut tx = state.pool.begin().await?;
     deploy::lock_project(&mut tx, org, &name).await?;
     let project_id: Uuid = sqlx::query("SELECT id FROM projects WHERE org_id = $1 AND name = $2")
@@ -905,6 +941,9 @@ async fn sync_source(
 ) -> ApiResult<Json<Value>> {
     let (actor, org) = user(&state, &headers, WRITE).await?;
     let apply = body.map(|Json(b)| b.apply).unwrap_or(true);
+    if apply {
+        reject_agent(&actor, "apply GitOps syncs")?;
+    }
     let project_id: Uuid = sqlx::query("SELECT id FROM projects WHERE org_id = $1 AND name = $2")
         .bind(org)
         .bind(&name)
@@ -913,7 +952,7 @@ async fn sync_source(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no project named {name:?}")))?
         .get(0);
 
-    let res = sync_project(&state, project_id, apply, &actor.name, Some(actor.token_id)).await?;
+    let res = sync_project(&state, project_id, apply, &actor.name, Some(actor.token_id), Some(&actor)).await?;
     Ok(Json(json!({
         "project": name,
         "sync_status": res.sync_status,
@@ -962,7 +1001,7 @@ async fn webhook(
         return Ok(Json(json!({ "ok": true, "ignored": true, "reason": "different branch" })));
     }
 
-    let res = sync_project(&state, project_id, auto_sync, "gitops-webhook", None).await?;
+    let res = sync_project(&state, project_id, auto_sync, "gitops-webhook", None, None).await?;
     Ok(Json(json!({
         "ok": true,
         "sync_status": res.sync_status,
@@ -999,7 +1038,7 @@ pub async fn run(state: AppState) {
         for row in rows {
             let project_id: Uuid = row.get("project_id");
             let auto_sync: bool = row.get("auto_sync");
-            if let Err(e) = sync_project(&state, project_id, auto_sync, "gitops-poll", None).await {
+            if let Err(e) = sync_project(&state, project_id, auto_sync, "gitops-poll", None, None).await {
                 eprintln!("fyrtal-control: gitops poll for {project_id} failed: {}", e.message());
             }
         }
@@ -1069,5 +1108,46 @@ mod tests {
         assert!(webhook_matches_branch(&json!({ "ref": "refs/heads/main" }), "main"));
         assert!(!webhook_matches_branch(&json!({ "ref": "refs/heads/staging" }), "main"));
         assert!(webhook_matches_branch(&json!({}), "main"));
+    }
+
+    #[test]
+    fn rejects_agent_gitops_mutations_and_blocks_target_environment_escalation() {
+        let agent = Actor::for_test("developer", true);
+        let human = Actor::for_test("developer", false);
+        assert_eq!(reject_agent(&agent, "apply GitOps syncs").unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert!(reject_agent(&human, "apply GitOps syncs").is_ok());
+
+        let caps = std::collections::BTreeMap::from([("production".to_string(), "viewer".to_string())]);
+        let prod_spec = Application::parse(
+            "apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: fsn1
+  environment: production
+  services:
+    web: { image: ghcr.io/acme/web:1, port: 8080 }
+",
+        )
+        .unwrap();
+        let staging_spec = Application::parse(
+            "apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: fsn1
+  environment: staging
+  services:
+    web: { image: ghcr.io/acme/web:1, port: 8080 }
+",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::rbac::allow(&human, &caps, &prod_spec.spec.environment, "developer").unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(crate::rbac::allow(&human, &caps, &staging_spec.spec.environment, "developer").is_ok());
     }
 }

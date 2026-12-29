@@ -84,14 +84,151 @@ pub fn volume_data_dir(pool: &Path, volume_id: &str) -> std::path::PathBuf {
     pool.join(volume_id).join("data")
 }
 
-/// The registry an image reference names: `ghcr.io` for `ghcr.io/acme/shop:v1`,
-/// `docker.io` for `postgres:17` and `library/postgres`.
+/// Canonical registry name used for credential matching:
+/// `index.docker.io` and `registry-1.docker.io` normalize to `docker.io`.
+pub fn canonical_registry(server: &str) -> &str {
+    match server {
+        "index.docker.io" | "registry-1.docker.io" | "docker.io" => "docker.io",
+        other => other,
+    }
+}
+
+/// The canonical registry an image reference names: `ghcr.io` for `ghcr.io/acme/shop:v1`,
+/// `docker.io` for `postgres:17`, `library/postgres`, `index.docker.io/library/postgres`.
 pub fn image_registry(image: &str) -> &str {
-    match image.split_once('/') {
-        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => first,
+    let trimmed = image.trim();
+    match trimmed.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
+            canonical_registry(first)
+        }
         _ => "docker.io",
     }
 }
+
+/// Parsed OCI image reference (`registry/repository:tag` or `@sha256:...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedImageRef {
+    /// Host used for HTTP requests (`registry-1.docker.io` for Docker Hub).
+    pub registry_host: String,
+    /// Canonical registry key used to match credentials (`docker.io` for Docker Hub).
+    pub auth_server: String,
+    pub repository: String,
+    /// Tag (`v1`, `latest`) or immutable digest (`sha256:...`).
+    pub reference: String,
+}
+
+impl ParsedImageRef {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            bail!("empty image reference");
+        }
+        if raw.contains("://") {
+            bail!("image reference {raw:?} must not contain a URL scheme");
+        }
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("image reference {raw:?} contains invalid whitespace or control characters");
+        }
+        // Split digest (`@sha256:...`) or tag (`:v1`), careful not to split a registry port.
+        // Also supports `repo:tag@sha256:...` (digest takes precedence over tag, per OCI/Docker).
+        let (name_part, reference) = if let Some((left, digest)) = raw.split_once('@') {
+            let last_slash = left.rfind('/');
+            let stripped = match left.rfind(':') {
+                Some(colon) if last_slash.is_none_or(|s| colon > s) => &left[..colon],
+                _ => left,
+            };
+            (stripped, digest.to_string())
+        } else {
+            let last_slash = raw.rfind('/');
+            match raw.rfind(':') {
+                Some(colon) if last_slash.is_none_or(|s| colon > s) => {
+                    (&raw[..colon], raw[colon + 1..].to_string())
+                }
+                _ => (raw, "latest".to_string()),
+            }
+        };
+        if name_part.is_empty() || reference.is_empty() {
+            bail!("invalid image reference {raw:?}");
+        }
+        let (auth_server, registry_host, repository) = match name_part.split_once('/') {
+            Some((first, rest))
+                if first.contains('.') || first.contains(':') || first == "localhost" =>
+            {
+                let auth = canonical_registry(first).to_string();
+                let host = if auth == "docker.io" {
+                    "registry-1.docker.io".to_string()
+                } else {
+                    first.to_string()
+                };
+                let repo = if auth == "docker.io" && !rest.contains('/') {
+                    format!("library/{rest}")
+                } else {
+                    rest.to_string()
+                };
+                (auth, host, repo)
+            }
+            Some(_) => (
+                "docker.io".to_string(),
+                "registry-1.docker.io".to_string(),
+                name_part.to_string(),
+            ),
+            None => (
+                "docker.io".to_string(),
+                "registry-1.docker.io".to_string(),
+                format!("library/{name_part}"),
+            ),
+        };
+        if repository.is_empty() || repository.starts_with('/') || repository.ends_with('/') {
+            bail!("invalid image repository in {raw:?}");
+        }
+        Ok(Self {
+            registry_host,
+            auth_server,
+            repository,
+            reference,
+        })
+    }
+
+    pub fn is_digest(&self) -> bool {
+        self.reference.starts_with("sha256:")
+    }
+
+    pub fn is_local_host(&self) -> bool {
+        self.registry_host == "localhost"
+            || self.registry_host.starts_with("localhost:")
+            || self.registry_host.starts_with("127.0.0.1")
+            || self.registry_host.starts_with("[::1]")
+    }
+
+    pub fn base_url(&self) -> String {
+        let scheme = if self.is_local_host() { "http" } else { "https" };
+        format!("{scheme}://{}", self.registry_host)
+    }
+}
+
+/// Parses `registry=https://mirror.example.com` entries into `(canonical_registry, mirror_base_url)`.
+/// A bare URL without `=` applies as a mirror for `docker.io`.
+pub fn parse_registry_mirrors(entries: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (reg, url) = match trimmed.split_once('=') {
+            Some((r, u)) => (canonical_registry(r.trim()).to_string(), u.trim().trim_end_matches('/').to_string()),
+            None => ("docker.io".to_string(), trimmed.trim_end_matches('/').to_string()),
+        };
+        if reg.is_empty() || (!url.starts_with("https://") && !url.starts_with("http://")) {
+            bail!("invalid registry mirror {raw:?} (expected `docker.io=https://mirror.example.com`)");
+        }
+        out.push((reg, url));
+    }
+    Ok(out)
+}
+
+/// Default port for host-to-host content-addressed OCI blob peer cache over Platform CA mTLS.
+pub const BLOB_PEER_PORT: u16 = 7446;
 
 /// Port on a pod's service address where its supervisor accepts mutual TLS.
 pub const MESH_PORT: u16 = 7443;
@@ -405,13 +542,12 @@ impl PodSpec {
                     bail!("mesh.metrics port {} collides with a mesh.uses local_port", m.port);
                 }
             }
-            if mesh.scrapes {
-                if mesh.app_port == Some(SCRAPE_PORT)
+            if mesh.scrapes
+                && (mesh.app_port == Some(SCRAPE_PORT)
                     || ports.contains(&SCRAPE_PORT)
-                    || mesh.metrics.as_ref().is_some_and(|m| m.port == SCRAPE_PORT)
-                {
-                    bail!("mesh.scrapes uses port {SCRAPE_PORT}, which is already in use");
-                }
+                    || mesh.metrics.as_ref().is_some_and(|m| m.port == SCRAPE_PORT))
+            {
+                bail!("mesh.scrapes uses port {SCRAPE_PORT}, which is already in use");
             }
             for route in &mesh.routes {
                 let bad_path = !route.path.starts_with('/')
@@ -604,5 +740,37 @@ mod tests {
             let json = MINIMAL.replace("fd00:f::10", addr);
             assert!(parse(&json).is_err(), "address {addr} should be rejected");
         }
+    }
+
+    #[test]
+    fn canonicalizes_and_parses_image_references() {
+        assert_eq!(image_registry("postgres:17"), "docker.io");
+        assert_eq!(image_registry("index.docker.io/library/postgres:17"), "docker.io");
+        assert_eq!(image_registry("registry-1.docker.io/acme/web:1"), "docker.io");
+        assert_eq!(image_registry("ghcr.io/acme/web:1"), "ghcr.io");
+        assert_eq!(image_registry("localhost:5000/app:dev"), "localhost:5000");
+
+        let digest_with_tag = ParsedImageRef::parse(
+            "ghcr.io/acme/web:1.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        assert_eq!(digest_with_tag.auth_server, "ghcr.io");
+        assert_eq!(digest_with_tag.repository, "acme/web");
+        assert!(digest_with_tag.is_digest());
+
+        assert!(ParsedImageRef::parse("file:///etc/passwd").is_err());
+
+        let mirrors = parse_registry_mirrors(&[
+            "docker.io=https://mirror.gcr.io/".into(),
+            "https://cache.internal:5000".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            mirrors,
+            vec![
+                ("docker.io".into(), "https://mirror.gcr.io".into()),
+                ("docker.io".into(), "https://cache.internal:5000".into()),
+            ]
+        );
     }
 }

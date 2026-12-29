@@ -66,6 +66,7 @@ fn last_lines(path: &Path, want: usize, budget: &mut usize) -> Vec<Vec<u8>> {
 }
 
 /// The answer to a request for the last `lines` lines of pod `id`, whose directory is under `pods_dir`.
+#[allow(dead_code)]
 pub fn tail(pods_dir: &Path, id: &str, lines: usize) -> Value {
     tail_opts(pods_dir, id, lines, false)
 }

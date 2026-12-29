@@ -25,7 +25,7 @@ use rustls::server::{ClientHello, ResolvesServerCert, ResolvesServerCertUsingSni
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -91,11 +91,13 @@ pub struct RouterTable {
 
 pub type SharedRouter = Arc<RwLock<Arc<RouterTable>>>;
 
+pub type PublicAcceptorBuild = (Option<TlsAcceptor>, Vec<(String, String)>);
+
 /// Builds a `TlsAcceptor` for public HTTPS on `:8443` from all loaded functions' public certs.
 ///
 /// A certificate that cannot be used is left out and reported by hostname, so one tenant's
 /// bad certificate costs that hostname only, not every function on the host.
-pub fn build_public_acceptor(entries: &[PublicCertEntry]) -> Result<(Option<TlsAcceptor>, Vec<(String, String)>)> {
+pub fn build_public_acceptor(entries: &[PublicCertEntry]) -> Result<PublicAcceptorBuild> {
     let provider = fyrtal_pki::tls::pqc_public_provider();
     let mut by_name = ResolvesServerCertUsingSni::new();
     let mut rejected = Vec::new();
@@ -482,7 +484,7 @@ fn peer_san_dns(tls: &tokio_rustls::server::TlsStream<TcpStream>) -> Option<Stri
 }
 
 /// Reads and verifies the Fyrtal signed PROXY protocol v2 preamble from `fyrtal-edge`.
-async fn read_signed_proxy_v2(stream: &mut TcpStream, keys: &[Vec<u8>]) -> Result<IpAddr> {
+async fn read_signed_proxy_v2<R: AsyncRead + Unpin>(stream: &mut R, keys: &[Vec<u8>]) -> Result<IpAddr> {
     let mut head = [0u8; 16];
     timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut head))
         .await
@@ -493,7 +495,6 @@ async fn read_signed_proxy_v2(stream: &mut TcpStream, keys: &[Vec<u8>]) -> Resul
     if (head[12] & 0xf0) != 0x20 || (head[12] & 0x0f) != 0x01 {
         bail!("unsupported PROXY v2 version or command");
     }
-    let family = head[13] & 0xf0;
     let body_len = u16::from_be_bytes([head[14], head[15]]) as usize;
     if body_len > 2048 {
         bail!("oversized PROXY v2 header");
@@ -503,15 +504,17 @@ async fn read_signed_proxy_v2(stream: &mut TcpStream, keys: &[Vec<u8>]) -> Resul
         .await
         .context("reading PROXY v2 body")??;
 
-    let (addr_len, client_ip) = match family {
-        0x10 if body.len() >= 12 => {
+    let (addr_len, client_ip) = match head[13] {
+        0x11 if body.len() >= 12 => {
             let ip = IpAddr::V4(Ipv4Addr::new(body[0], body[1], body[2], body[3]));
             (12usize, ip)
         }
-        0x20 if body.len() >= 36 => {
+        0x21 if body.len() >= 36 => {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&body[..16]);
-            (36usize, IpAddr::V6(Ipv6Addr::from(octets)))
+            let v6 = Ipv6Addr::from(octets);
+            let ip = v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6));
+            (36usize, ip)
         }
         _ => bail!("unsupported PROXY v2 address family"),
     };
@@ -533,9 +536,10 @@ async fn read_signed_proxy_v2(stream: &mut TcpStream, keys: &[Vec<u8>]) -> Resul
             if now.abs_diff(ts) > SIGNATURE_AGE {
                 bail!("expired edge PROXY v2 signature");
             }
-            let mut msg = Vec::with_capacity(SIGNED_AS.len() + 8 + addr_len);
+            let mut msg = Vec::with_capacity(SIGNED_AS.len() + 8 + 1 + addr_len);
             msg.extend_from_slice(SIGNED_AS);
             msg.extend_from_slice(&val[..8]);
+            msg.push(head[13]);
             msg.extend_from_slice(&body[..addr_len]);
             let ok = keys
                 .iter()
@@ -564,3 +568,92 @@ pub fn default_mesh_bind(ip: IpAddr) -> SocketAddr {
 
 #[allow(dead_code)]
 fn _assert_resolver_send(_: &dyn ResolvesServerCert, _: &ClientHello<'_>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    /// Builds a signed PROXY v2 header using the exact wire layout produced by `fyrtal-edge::proxy`.
+    fn build_edge_proxy_v2(client: SocketAddr, dest: SocketAddr, key: &[u8], now_secs: u64) -> Vec<u8> {
+        let (fam, addrs) = match (client, dest) {
+            (SocketAddr::V4(s), SocketAddr::V4(d)) => {
+                let mut a = Vec::with_capacity(12);
+                a.extend_from_slice(&s.ip().octets());
+                a.extend_from_slice(&d.ip().octets());
+                a.extend_from_slice(&s.port().to_be_bytes());
+                a.extend_from_slice(&d.port().to_be_bytes());
+                (0x11u8, a)
+            }
+            (SocketAddr::V6(s), SocketAddr::V6(d)) => {
+                let mut a = Vec::with_capacity(36);
+                a.extend_from_slice(&s.ip().octets());
+                a.extend_from_slice(&d.ip().octets());
+                a.extend_from_slice(&s.port().to_be_bytes());
+                a.extend_from_slice(&d.port().to_be_bytes());
+                (0x21u8, a)
+            }
+            _ => panic!("mismatched address families"),
+        };
+        let ts = now_secs.to_be_bytes();
+        let mut signed = Vec::with_capacity(SIGNED_AS.len() + 8 + 1 + addrs.len());
+        signed.extend_from_slice(SIGNED_AS);
+        signed.extend_from_slice(&ts);
+        signed.push(fam);
+        signed.extend_from_slice(&addrs);
+        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), &signed);
+
+        let body_len = addrs.len() + 3 + 8 + 32;
+        let mut out = Vec::with_capacity(16 + body_len);
+        out.extend_from_slice(PROXY_SIGNATURE);
+        out.push(0x21);
+        out.push(fam);
+        out.extend_from_slice(&(body_len as u16).to_be_bytes());
+        out.extend_from_slice(&addrs);
+        out.push(SIGNATURE_TLV);
+        out.extend_from_slice(&40u16.to_be_bytes());
+        out.extend_from_slice(&ts);
+        out.extend_from_slice(tag.as_ref());
+        out
+    }
+
+    async fn run_read(bytes: &[u8], keys: &[Vec<u8>]) -> Result<IpAddr> {
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        writer.write_all(bytes).await.unwrap();
+        writer.shutdown().await.unwrap();
+        read_signed_proxy_v2(&mut reader, keys).await
+    }
+
+    #[tokio::test]
+    async fn verifies_edge_signed_proxy_v2_headers_and_rejects_tampering() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let key_new = b"edge-key-new-32-bytes-0123456789".to_vec();
+        let key_old = b"edge-key-old-32-bytes-9876543210".to_vec();
+        let keys = vec![key_new.clone(), key_old.clone()];
+
+        // IPv4 with current key.
+        let v4 = build_edge_proxy_v2("203.0.113.9:51234".parse().unwrap(), "198.51.100.1:443".parse().unwrap(), &key_new, now);
+        assert_eq!(run_read(&v4, &keys).await.unwrap(), "203.0.113.9".parse::<IpAddr>().unwrap());
+
+        // IPv6 with previous key (overlap window).
+        let v6 = build_edge_proxy_v2("[2001:db8::42]:51234".parse().unwrap(), "[2001:db8::1]:443".parse().unwrap(), &key_old, now);
+        assert_eq!(run_read(&v6, &keys).await.unwrap(), "2001:db8::42".parse::<IpAddr>().unwrap());
+
+        // IPv4-mapped IPv6 canonicalizes to IPv4.
+        let mapped = build_edge_proxy_v2("[::ffff:203.0.113.77]:51234".parse().unwrap(), "[::ffff:198.51.100.1]:443".parse().unwrap(), &key_new, now);
+        assert_eq!(run_read(&mapped, &keys).await.unwrap(), "203.0.113.77".parse::<IpAddr>().unwrap());
+
+        // Non-TCP transport nibble (0x12 = IPv4 UDP) is rejected.
+        let mut udp = v4.clone();
+        udp[13] = 0x12;
+        assert!(run_read(&udp, &keys).await.is_err());
+
+        // Wrong key is rejected.
+        let wrong = build_edge_proxy_v2("203.0.113.9:51234".parse().unwrap(), "198.51.100.1:443".parse().unwrap(), b"wrong-key", now);
+        assert!(run_read(&wrong, &keys).await.is_err());
+
+        // Expired timestamp is rejected.
+        let expired = build_edge_proxy_v2("203.0.113.9:51234".parse().unwrap(), "198.51.100.1:443".parse().unwrap(), &key_new, now - SIGNATURE_AGE - 10);
+        assert!(run_read(&expired, &keys).await.is_err());
+    }
+}

@@ -214,6 +214,7 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE deploys ADD COLUMN IF NOT EXISTS prev_memory_mb bigint",
     "ALTER TABLE deploys ADD COLUMN IF NOT EXISTS prev_volume_mb bigint",
     "ALTER TABLE deploys ADD COLUMN IF NOT EXISTS prev_placement int",
+    "ALTER TABLE deploys ADD COLUMN IF NOT EXISTS prev_volume_overrides jsonb",
     // One deploy at a time per project.
     "CREATE UNIQUE INDEX IF NOT EXISTS deploys_one_running ON deploys (project_id) WHERE state = 'running'",
     "CREATE TABLE IF NOT EXISTS job_runs (

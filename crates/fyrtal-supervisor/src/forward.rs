@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,8 @@ const BATCH_BYTES: usize = 512 << 10;
 /// How often the files are looked at when there was nothing new.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum response bytes buffered when reading diagnostic error messages from a log sink.
+const MAX_DIAG_BYTES: usize = 4096;
 /// After a failure the next try waits this long, doubling up to the longest.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
@@ -279,7 +282,108 @@ fn external_body(to: &ExternalLogs, entries: &[Entry]) -> serde_json::Value {
     }
 }
 
-async fn push_external(client: &reqwest::Client, to: &ExternalLogs, entries: &[Entry]) -> Sent {
+fn is_disallowed_external_ip(ip: IpAddr, local_prefix: Option<[u8; 8]>) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_external_ip(IpAddr::V4(v4), local_prefix);
+            }
+            if let Some(prefix) = local_prefix {
+                if v6.octets()[..8] == prefix {
+                    return true;
+                }
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn validate_external_url(url: &str, local_prefix: Option<[u8; 8]>) -> Result<(String, u16), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| format!("{url:?} is not a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("{url:?} must use http:// or https://"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{url:?} has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let blocked = || Err(format!("{host} is in a private or host-local network; external log sinks must be on the public internet"));
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".internal") || host.ends_with(".local") {
+        return blocked();
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_disallowed_external_ip(ip, local_prefix) {
+            return blocked();
+        }
+    }
+    let port = parsed.port_or_known_default().unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+    Ok((host, port))
+}
+
+async fn resolve_external_client(url: &str, local_prefix: Option<[u8; 8]>) -> Result<reqwest::Client, Sent> {
+    let (host, port) = validate_external_url(url, local_prefix).map_err(Sent::Refused)?;
+    let addrs: Vec<SocketAddr> = match timeout(ANSWER_TIMEOUT, tokio::net::lookup_host((host.as_str(), port))).await {
+        Ok(Ok(iter)) => iter.collect(),
+        Ok(Err(e)) => return Err(Sent::Failed(format!("{url}: cannot resolve {host}: {e}"))),
+        Err(_) => return Err(Sent::Failed(format!("{url}: DNS lookup timed out for {host}"))),
+    };
+    let Some(&addr) = addrs.first() else {
+        return Err(Sent::Failed(format!("{url}: {host} resolved to no addresses")));
+    };
+    if addrs.iter().any(|a| is_disallowed_external_ip(a.ip(), local_prefix)) {
+        return Err(Sent::Refused(format!("{host} resolves to a private or host-local address")));
+    }
+    reqwest::Client::builder()
+        .timeout(ANSWER_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&host, addr)
+        .build()
+        .map_err(|e| Sent::Failed(format!("{url}: {e}")))
+}
+
+async fn read_capped_hyper_body<B>(mut body: B, max_bytes: usize) -> Vec<u8>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let mut out = Vec::with_capacity(max_bytes.min(512));
+    while out.len() < max_bytes {
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let take = (max_bytes - out.len()).min(data.len());
+                    out.extend_from_slice(&data[..take]);
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+async fn push_external(to: &ExternalLogs, local_prefix: Option<[u8; 8]>, entries: &[Entry]) -> Sent {
+    let client = match resolve_external_client(&to.url, local_prefix).await {
+        Ok(c) => c,
+        Err(sent) => return sent,
+    };
     let is_vlogs = to.format == "victorialogs";
     let (body, content_type) = if is_vlogs {
         (victoria_logs_body(&to.labels, entries), "application/stream+json")
@@ -302,21 +406,32 @@ async fn push_external(client: &reqwest::Client, to: &ExternalLogs, entries: &[E
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
         }
     }
-    let answer = match timeout(ANSWER_TIMEOUT, req.send()).await {
+    let mut answer = match timeout(ANSWER_TIMEOUT, req.send()).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => return Sent::Failed(format!("{}: {e}", to.url)),
         Err(_) => return Sent::Failed(format!("{}: no answer within {} seconds", to.url, ANSWER_TIMEOUT.as_secs())),
     };
     let status = answer.status();
-    let said = timeout(ANSWER_TIMEOUT, answer.bytes())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let said = String::from_utf8_lossy(&said[..said.len().min(200)]).trim().to_string();
+    let said_bytes = timeout(ANSWER_TIMEOUT, async {
+        let mut buf = Vec::with_capacity(256);
+        while buf.len() < MAX_DIAG_BYTES {
+            match answer.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = (MAX_DIAG_BYTES - buf.len()).min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                _ => break,
+            }
+        }
+        buf
+    })
+    .await
+    .unwrap_or_default();
+    let said = String::from_utf8_lossy(&said_bytes[..said_bytes.len().min(200)]).trim().to_string();
     match status {
         s if s.is_success() => Sent::Taken,
         reqwest::StatusCode::TOO_MANY_REQUESTS => Sent::Failed(format!("it answered {status}: {said}")),
+        s if s.is_redirection() => Sent::Refused(format!("redirects are not followed ({status})")),
         s if s.is_client_error() => Sent::Refused(format!("it answered {status}: {said}")),
         _ => Sent::Failed(format!("it answered {status}: {said}")),
     }
@@ -364,7 +479,7 @@ async fn push(to: &Loki, sink: InternalSink, live: &Arc<Live>, tunnels: &Tunnels
             last = format!("{address}: its supervisor did not answer");
             continue;
         };
-        tokio::spawn(async move {
+        let conn_task = tokio::spawn(async move {
             let _ = connection.await;
             drop(counted);
         });
@@ -374,22 +489,31 @@ async fn push(to: &Loki, sink: InternalSink, live: &Arc<Live>, tunnels: &Tunnels
         }
         let request = builder.body(Full::new(body.clone()));
         let Ok(request) = request else {
+            conn_task.abort();
             return Sent::Failed("the request could not be made".to_string());
         };
         let answer = match timeout(ANSWER_TIMEOUT, sender.send_request(request)).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(e)) => {
+                conn_task.abort();
                 last = format!("{address}: {e}");
                 continue;
             }
             Err(_) => {
+                conn_task.abort();
                 last = format!("{address}: no answer within {} seconds", ANSWER_TIMEOUT.as_secs());
                 continue;
             }
         };
         let status = answer.status();
-        let said = timeout(ANSWER_TIMEOUT, answer.into_body().collect()).await.ok().and_then(Result::ok).map(|body| body.to_bytes()).unwrap_or_default();
-        let said = String::from_utf8_lossy(&said[..said.len().min(200)]).trim().to_string();
+        let said_bytes = match timeout(ANSWER_TIMEOUT, read_capped_hyper_body(answer.into_body(), MAX_DIAG_BYTES)).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                conn_task.abort();
+                Vec::new()
+            }
+        };
+        let said = String::from_utf8_lossy(&said_bytes[..said_bytes.len().min(200)]).trim().to_string();
         match status {
             status if status.is_success() => return Sent::Taken,
             // 429 and 5xx are transient: try the remaining replicas before failing the batch.
@@ -419,12 +543,8 @@ fn remember(path: &Path, position: Position) {
 }
 
 /// Follows the pod's log and sends it on for as long as the task runs.
-pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log, drain: Arc<Drain>) {
+pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log, drain: Arc<Drain>, local_prefix: Option<[u8; 8]>) {
     let tunnels = Tunnels::default();
-    let external_http = reqwest::Client::builder()
-        .timeout(ANSWER_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     // Where the log stood when this supervisor started. A pod that was started
     // with the setting has its first lines sent too: a job may be over before
     // the first certificate is read, and its lines are found again from here.
@@ -535,7 +655,7 @@ pub async fn run(log_dir: PathBuf, sent_file: PathBuf, shared: Shared, log: Log,
                 (to.service.as_str(), res)
             }
             Dest::External(to) => {
-                let res = push_external(&external_http, to, entries).await;
+                let res = push_external(to, local_prefix, entries).await;
                 (to.url.as_str(), res)
             }
         };
@@ -721,5 +841,43 @@ mod tests {
         assert_eq!(vl_lines[0]["service"], "web");
         assert_eq!(vl_lines[1]["_msg"], "oops");
         assert_eq!(vl_lines[1]["stream"], "stderr");
+    }
+
+    #[test]
+    fn external_url_validator_blocks_private_loopback_metadata_and_pod_prefix() {
+        let pod_prefix = Some([0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x02]);
+        for bad in [
+            "http://127.0.0.1:9428/insert/jsonline",
+            "https://[::1]:443/push",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5:3100/loki/api/v1/push",
+            "http://100.64.0.1:3100/loki/api/v1/push",
+            "http://[fd00::1]:8080/push",
+            "http://[::ffff:127.0.0.1]:8080/push",
+            "http://[2001:db8:1:2::42]:8080/push",
+            "https://localhost:3100/push",
+            "https://loki.cluster.internal/push",
+            "ftp://logs.example.com/push",
+        ] {
+            assert!(validate_external_url(bad, pod_prefix).is_err(), "expected {bad} to be rejected");
+        }
+        assert_eq!(
+            validate_external_url("https://logs-prod.grafana.net/loki/api/v1/push", pod_prefix).unwrap(),
+            ("logs-prod.grafana.net".to_string(), 443)
+        );
+        assert_eq!(
+            validate_external_url("https://198.51.100.10:9428/insert/jsonline", pod_prefix).unwrap(),
+            ("198.51.100.10".to_string(), 9428)
+        );
+        // Different /64 global IPv6 prefix is allowed.
+        assert!(validate_external_url("https://[2001:db8:9:9::1]:9428/insert/jsonline", pod_prefix).is_ok());
+    }
+
+    #[tokio::test]
+    async fn capped_body_read_truncates_oversized_diagnostic_body() {
+        let huge = Bytes::from(vec![b'x'; MAX_DIAG_BYTES * 8]);
+        let body = Full::new(huge);
+        let got = read_capped_hyper_body(body, MAX_DIAG_BYTES).await;
+        assert_eq!(got.len(), MAX_DIAG_BYTES);
     }
 }

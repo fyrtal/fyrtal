@@ -156,6 +156,15 @@ enum Command {
         #[arg(long)]
         fail_on: Option<String>,
     },
+    /// Verify registry access and resolve an image tag to its immutable `@sha256:...` digest
+    Resolve {
+        project: String,
+        /// Image reference to verify and resolve (e.g. `ghcr.io/acme/web:1.4.2`)
+        image: String,
+        /// Print the full JSON response (digest, pinned ref, platforms, auth status)
+        #[arg(long)]
+        json: bool,
+    },
     /// Turn a docker-compose.yml, a Procfile, a fly.toml or Kubernetes manifests into a spec, printed to standard output
     Translate {
         file: PathBuf,
@@ -1416,9 +1425,9 @@ async fn run(cli: Cli) -> Result<bool> {
                 println!("Deploying preview {preview_name} ({preview_env})...");
                 let answer = api
                     .call(
-                        reqwest::Method::POST,
-                        &format!("/v1/projects/{}/apply", encode_segment(&preview_name)),
-                        Some(("text/yaml", preview_yaml)),
+                        reqwest::Method::PUT,
+                        &format!("/v1/projects/{}/spec", encode_segment(&preview_name)),
+                        Some(("text/plain", preview_yaml)),
                     )
                     .await?;
                 if answer["changed"] == json!(false) {
@@ -1535,6 +1544,29 @@ async fn run(cli: Cli) -> Result<bool> {
                 None => false,
             };
             Ok(!failed)
+        }
+        Command::Resolve { project, image, json: as_json } => {
+            let api = Api::new(&cli)?;
+            let path = format!("/v1/projects/{}/images/resolve", encode_segment(project));
+            let answer = api
+                .call(
+                    reqwest::Method::POST,
+                    &path,
+                    Some(("application/json", json!({ "image": image }).to_string())),
+                )
+                .await?;
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+            } else {
+                println!("{}", answer["pinned"].as_str().unwrap_or_default());
+                if let Some(platforms) = answer["platforms"].as_array() {
+                    let list: Vec<&str> = platforms.iter().filter_map(Value::as_str).collect();
+                    if !list.is_empty() {
+                        eprintln!("platforms: {}", list.join(", "));
+                    }
+                }
+            }
+            Ok(true)
         }
         Command::Translate { file, project, extra, image } => {
             let read = |path: &PathBuf| std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()));
@@ -1655,5 +1687,12 @@ mod tests {
         assert_eq!(shell_quote("-la"), "-la");
         assert_eq!(shell_quote("hello world"), "'hello world'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn parses_plan_deploy_and_preview_commands() {
+        assert!(Cli::try_parse_from(["fyrtal", "plan", "--file", "fyrtal.yaml"]).is_ok());
+        assert!(Cli::try_parse_from(["fyrtal", "deploy", "--file", "fyrtal.yaml"]).is_ok());
+        assert!(Cli::try_parse_from(["fyrtal", "preview", "up", "--file", "fyrtal.yaml", "--slug", "pr-42"]).is_ok());
     }
 }

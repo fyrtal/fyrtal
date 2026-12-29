@@ -377,6 +377,7 @@ impl Client {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn solve(
         &self,
         signer: &Signer<'_>,

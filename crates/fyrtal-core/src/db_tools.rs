@@ -266,7 +266,7 @@ async fn overview(
             let table_indices: Vec<usize> = listed
                 .iter()
                 .enumerate()
-                .filter(|(_, row)| row.get(1).map(String::as_str) == Some("table") && row.first().is_some())
+                .filter(|(_, row)| row.get(1).map(String::as_str) == Some("table") && !row.is_empty())
                 .map(|(i, _)| i)
                 .collect();
             let mut counts: Vec<Option<u64>> = vec![None; listed.len()];
@@ -954,6 +954,7 @@ async fn clone_database(
         .fetch_one(&mut *tx)
         .await
         .map(|r| serde_json::from_value(r.get::<Value, _>(0)).unwrap_or_default())?;
+    let prev_overrides = overrides.clone();
     overrides.insert(target_database.clone(), cloned_vol_id.clone());
     sqlx::query("UPDATE projects SET volume_overrides = $2 WHERE id = $1")
         .bind(target_project.id)
@@ -981,6 +982,11 @@ async fn clone_database(
         actor: &actor.name,
     };
     let placed = deploy::start_deploy(&mut tx, &state, &target_project, &target_project_name, &target_app, new_revision, request).await?;
+    sqlx::query("UPDATE deploys SET prev_volume_overrides = $2 WHERE id = $1")
+        .bind(placed.deploy)
+        .bind(serde_json::to_value(&prev_overrides).unwrap_or_else(|_| json!({})))
+        .execute(&mut *tx)
+        .await?;
     db::bump_for_project(&mut tx, target_project.id).await?;
     db::audit(
         &mut tx,

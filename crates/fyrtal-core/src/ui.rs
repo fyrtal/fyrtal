@@ -181,4 +181,11 @@ mod tests {
         let resp = file(headers, "text/javascript; charset=utf-8", APP);
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     }
+
+    #[test]
+    fn console_routes_and_cli_snippets_match_real_endpoints_and_commands() {
+        assert!(!APP.contains("#/projects/new"), "new project route is #/new, not #/projects/new");
+        assert!(!APP.contains("fyrtal apply"), "CLI subcommand is `fyrtal deploy --file`, not `fyrtal apply`");
+        assert!(!APP.contains("Not built for SQLite yet"), "SQLite S3 backups are supported");
+    }
 }

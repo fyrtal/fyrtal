@@ -12,10 +12,10 @@ It is written in Rust and does not use Kubernetes.
 
 - **One spec per project.** The spec is the only way to change what runs. A deploy shows a plan first, replaces pods one at a time, and goes back if the new version does not become healthy.
 - **Post-quantum mutual TLS between services, without code changes.** Every project has its own ECDSA P-384 certificate authority, and all internal traffic (pod-to-pod mesh and agent-to-control-plane) requires TLS 1.3 with post-quantum key exchange (`X25519MLKEM768` / `ML-KEM-1024`) and 256-bit ciphers, with zero classical-only key-exchange fallback. A service can only be reached by the services of its project that the spec names.
-- **Databases with volumes.** PostgreSQL and Redis run as part of the project, on btrfs volumes with snapshots.
+- **Databases with volumes.** PostgreSQL, Redis, and SQLite (libSQL) run as part of the project, on btrfs volumes with snapshots and encrypted S3 backups.
 - **Public traffic.** Services get a hostname by default and can have their own, with certificates from Let's Encrypt and post-quantum-first TLS (`X25519MLKEM768` / `SECP256R1MLKEM768` with classical fallback) over HTTP/1.1, HTTP/2, and HTTP/3 (QUIC).
 - **Secrets, scheduled jobs, logs, metrics and a terminal** in the console and the command line.
-- **Logs to your own Loki.** Name a service of the project in the spec and every pod's lines are sent there through the mesh.
+- **Log shipping.** Send every pod's lines over the mesh to an in-project Loki or VictoriaLogs service, or ship to any external HTTPS log sink (`loki`, `victorialogs`, `otlp`, or `json`).
 - **Prometheus metrics on request.** A service says where its metrics are, a collector in the project is allowed to scrape, and each pod becomes a target reached over mutual TLS.
 - **Organizations, roles and API tokens.** Billing, support tickets and email are built in and switched off until you configure them.
 - **Coming from elsewhere.** A `docker-compose.yml`, a Heroku `Procfile`, a `fly.toml` or Kubernetes manifests are translated into a first spec, with notes on what did not carry over.
@@ -70,7 +70,7 @@ This starts a control plane, two hosts and a demo project in containers, and pri
 | `fyrtal-edge` | One per host. Routes public TLS connections to pods without decrypting them |
 | `fyrtal` | The command line |
 
-`ARCHITECTURE.md` explains the design and the reasons for it. `UI.md` describes the console, `BILLING.md` the billing model, and `MCP.md` a planned server for AI agents.
+`ARCHITECTURE.md` explains the design and the reasons for it. `UI.md` describes the console, `BILLING.md` the billing model, and `MCP.md` the built-in MCP server for AI agents.
 
 ## Working on it
 

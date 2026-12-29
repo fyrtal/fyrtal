@@ -118,7 +118,7 @@ async fn handle_tcp(mut stream: TcpStream, zone: &str, pool: &PgPool) -> Result<
     let mut len_buf = [0u8; 2];
     tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf)).await??;
     let len = usize::from(u16::from_be_bytes(len_buf));
-    if len < 12 || len > MAX_TCP_MSG {
+    if !(12..=MAX_TCP_MSG).contains(&len) {
         bail!("invalid DNS TCP message length");
     }
     let mut packet = vec![0u8; len];

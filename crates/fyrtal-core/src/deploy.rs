@@ -858,16 +858,16 @@ pub async fn start_deploy(
         }
     }
 
-    let prev = sqlx::query("SELECT host_id, revision, cpu, memory_mb, volume_mb, placement FROM projects WHERE id = $1")
+    let prev = sqlx::query("SELECT host_id, revision, cpu, memory_mb, volume_mb, placement, volume_overrides FROM projects WHERE id = $1")
         .bind(project.id)
         .fetch_one(&mut **tx)
         .await?;
 
     let deploy: i64 = sqlx::query(
         "INSERT INTO deploys (project_id, revision, reason, created_by, number,
-                              prev_host_id, prev_revision, prev_cpu, prev_memory_mb, prev_volume_mb, prev_placement)
+                              prev_host_id, prev_revision, prev_cpu, prev_memory_mb, prev_volume_mb, prev_placement, prev_volume_overrides)
          VALUES ($1, $2, $3, $4, (SELECT COALESCE(max(number), 0) + 1 FROM deploys WHERE project_id = $1),
-                 $5, $6, $7, $8, $9, $10)
+                 $5, $6, $7, $8, $9, $10, $11)
          RETURNING id",
     )
     .bind(project.id)
@@ -880,6 +880,7 @@ pub async fn start_deploy(
     .bind(prev.get::<i64, _>("memory_mb"))
     .bind(prev.get::<i64, _>("volume_mb"))
     .bind(prev.get::<i32, _>("placement"))
+    .bind(prev.get::<serde_json::Value, _>("volume_overrides"))
     .fetch_one(&mut **tx)
     .await?
     .get(0);

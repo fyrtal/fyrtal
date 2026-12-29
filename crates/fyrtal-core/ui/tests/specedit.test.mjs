@@ -2037,3 +2037,65 @@ test('diffLines reports unified hunks and detects identical texts', () => {
   assert.ok(kinds.includes('add:replicas: 4'));
 });
 
+test('setDatabaseBackup configures SQLite backups without pointInTime', { skip: NO_RUBY }, () => {
+  let text = addDatabase(SHOP, 'edge-db', { engine: 'sqlite', storage: '2Gi' });
+  text = addBucket(text, 'backups', {
+    endpoint: 'https://s3.eu-central-1.amazonaws.com',
+    bucket: 'sqlite-backups',
+    region: 'auto',
+    accessKeySecret: 'S3_ACCESS_KEY_ID',
+    secretKeySecret: 'S3_SECRET_ACCESS_KEY',
+  });
+  text = setDatabaseBackup(text, 'edge-db', {
+    bucket: 'backups',
+    schedule: '0 2 * * *',
+    retentionDays: 14,
+    pointInTime: false,
+  });
+  const doc = parse(text);
+  assert.equal(doc.spec.databases['edge-db'].engine, 'sqlite');
+  assert.equal(doc.spec.databases['edge-db'].backup.bucket, 'backups');
+  assert.equal(doc.spec.databases['edge-db'].backup.retentionDays, 14);
+  assert.equal(doc.spec.databases['edge-db'].backup.pointInTime, undefined);
+});
+
+test('spec.functions supports resourceRange, uses, routes, rename, and remove', { skip: NO_RUBY }, () => {
+  const base =
+    'apiVersion: fyrtal/v1alpha1\n' +
+    'kind: Application\n' +
+    'metadata:\n' +
+    '  name: hooks\n' +
+    'spec:\n' +
+    '  zone: fsn1\n' +
+    '  services:\n' +
+    '    api:\n' +
+    '      image: ghcr.io/acme/api:1\n' +
+    '      port: 8080\n' +
+    '  functions:\n' +
+    '    webhook:\n' +
+    '      image: ghcr.io/acme/webhook:1\n' +
+    '      public: true\n';
+  assert.ok(resourceRange(base, 'webhook'));
+  assert.ok(listResources(base).some((r) => r.kind === 'function' && r.name === 'webhook'));
+
+  let text = addUse(base, 'webhook', 'api');
+  text = setRoute(text, 'hooks.example.com', '/in', 'webhook');
+  let doc = parse(text);
+  assert.deepEqual(doc.spec.functions.webhook.uses, ['api']);
+  assert.equal(doc.spec.routes['hooks.example.com']['/in'], 'webhook');
+
+  const renamed = renameResource(text, 'webhook', 'ingest');
+  doc = parse(renamed);
+  assert.equal(doc.spec.functions.webhook, undefined);
+  assert.deepEqual(doc.spec.functions.ingest.uses, ['api']);
+  assert.equal(doc.spec.routes['hooks.example.com']['/in'], 'ingest');
+
+  const unlinked = removeUse(renamed, 'ingest', 'api');
+  assert.equal(parse(unlinked).spec.functions.ingest.uses, undefined);
+
+  const removed = removeResource(renamed, 'ingest');
+  doc = parse(removed);
+  assert.equal(doc.spec.functions, undefined);
+  assert.equal(doc.spec.routes, undefined);
+});
+

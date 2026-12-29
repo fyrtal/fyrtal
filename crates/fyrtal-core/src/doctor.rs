@@ -151,7 +151,7 @@ fn grade_for(score: u8) -> &'static str {
 
 fn format_mem_size(mb: u64) -> String {
     let rounded = mb.max(128).div_ceil(64) * 64;
-    if rounded >= 1024 && rounded % 1024 == 0 {
+    if rounded >= 1024 && rounded.is_multiple_of(1024) {
         format!("{}Gi", rounded / 1024)
     } else {
         format!("{rounded}Mi")
@@ -635,6 +635,43 @@ pub fn diagnose(input: &DoctorInput<'_>) -> DoctorReport {
     }
 }
 
+fn pod_observation_from_status(id: String, service: String, st: &Value) -> PodObservation {
+    let usage = st.get("usage");
+    let memory_bytes = usage
+        .and_then(|u| u.get("memory_mb"))
+        .and_then(Value::as_f64)
+        .filter(|mb| mb.is_finite() && *mb >= 0.0)
+        .map(|mb| (mb * 1024.0 * 1024.0).round() as u64)
+        .or_else(|| usage.and_then(|u| u.get("memory_bytes")).and_then(Value::as_u64));
+    PodObservation {
+        id,
+        service,
+        phase: st.get("phase").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+        health: st.get("health").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+        restarts: st.get("restarts").and_then(Value::as_i64).unwrap_or(0),
+        last_exit_reason: st.get("last_exit_reason").and_then(Value::as_str).map(String::from),
+        cpu_used: usage.and_then(|u| u.get("cpu")).and_then(Value::as_f64),
+        memory_bytes,
+    }
+}
+
+fn volume_observation_from_status(name: String, state: String, size_mb: i64, st: Option<&Value>) -> VolumeObservation {
+    let used_mb = st
+        .and_then(|v| v.get("used_mb"))
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            st.and_then(|v| v.get("used_bytes"))
+                .and_then(Value::as_f64)
+                .map(|b| b / (1024.0 * 1024.0))
+        });
+    VolumeObservation {
+        name,
+        state,
+        size_mb,
+        used_mb,
+    }
+}
+
 /// Runs Fyrtal Doctor against a live project in Postgres + `Live` memory.
 pub async fn diagnose_project(state: &AppState, org: Uuid, name: &str) -> ApiResult<DoctorReport> {
     let pid = project_id(state, org, name).await?;
@@ -669,17 +706,7 @@ pub async fn diagnose_project(state: &AppState, org: Uuid, name: &str) -> ApiRes
             .map(|(v, _)| v)
             .or_else(|| r.get::<Option<Value>, _>("status"))
             .unwrap_or(Value::Null);
-        let usage = st.get("usage");
-        pods.push(PodObservation {
-            id,
-            service,
-            phase: st.get("phase").and_then(Value::as_str).unwrap_or("unknown").to_string(),
-            health: st.get("health").and_then(Value::as_str).unwrap_or("unknown").to_string(),
-            restarts: st.get("restarts").and_then(Value::as_i64).unwrap_or(0),
-            last_exit_reason: st.get("last_exit_reason").and_then(Value::as_str).map(String::from),
-            cpu_used: usage.and_then(|u| u.get("cpu")).and_then(Value::as_f64),
-            memory_bytes: usage.and_then(|u| u.get("memory_bytes")).and_then(Value::as_u64),
-        });
+        pods.push(pod_observation_from_status(id, service, &st));
     }
 
     // Volumes.
@@ -691,17 +718,7 @@ pub async fn diagnose_project(state: &AppState, org: Uuid, name: &str) -> ApiRes
         .into_iter()
         .map(|r| {
             let st: Option<Value> = r.get("status");
-            let used_mb = st
-                .as_ref()
-                .and_then(|v| v.get("used_bytes"))
-                .and_then(Value::as_f64)
-                .map(|b| b / (1024.0 * 1024.0));
-            VolumeObservation {
-                name: r.get("name"),
-                state: r.get("state"),
-                size_mb: r.get("size_mb"),
-                used_mb,
-            }
+            volume_observation_from_status(r.get("name"), r.get("state"), r.get("size_mb"), st.as_ref())
         })
         .collect();
 
@@ -927,5 +944,76 @@ spec:
             latest_jobs: &[],
         });
         assert!(!report.findings.iter().any(|f| f.id == "orphan:internal-api"));
+    }
+
+    #[test]
+    fn parses_live_supervisor_memory_mb_and_agent_used_mb_telemetry() {
+        let yaml = "
+apiVersion: fyrtal/v1alpha1
+kind: Application
+metadata:
+  name: shop
+spec:
+  zone: fsn1
+  services:
+    hot:
+      image: ghcr.io/acme/hot:1
+      port: 8080
+      replicas: 2
+      public: true
+      health: { path: /healthz }
+      resources: { cpu: 0.5, memory: 256Mi }
+    idle:
+      image: ghcr.io/acme/idle:1
+      port: 8080
+      replicas: 2
+      public: true
+      health: { path: /healthz }
+      resources: { cpu: 2.0, memory: 2Gi }
+";
+        let app = Application::parse(yaml).unwrap();
+        // Exact JSON shape emitted by fyrtal-supervisor/src/stats.rs (`usage.memory_mb`).
+        let pods = vec![
+            pod_observation_from_status(
+                "hot-0".into(),
+                "hot".into(),
+                &serde_json::json!({
+                    "phase": "running",
+                    "health": "healthy",
+                    "restarts": 0,
+                    "usage": { "cpu": 0.2, "memory_mb": 230.0 }
+                }),
+            ),
+            pod_observation_from_status(
+                "idle-0".into(),
+                "idle".into(),
+                &serde_json::json!({
+                    "phase": "running",
+                    "health": "healthy",
+                    "restarts": 0,
+                    "usage": { "cpu": 0.05, "memory_mb": 128.0 }
+                }),
+            ),
+        ];
+        // Exact JSON shape emitted by fyrtal-agent/src/volumes.rs (`used_mb`).
+        let volumes = vec![
+            volume_observation_from_status("main".into(), "attached".into(), 1000, Some(&serde_json::json!({ "used_mb": 950 }))),
+            volume_observation_from_status("cache".into(), "attached".into(), 1000, Some(&serde_json::json!({ "used_mb": 840 }))),
+        ];
+        let report = diagnose(&DoctorInput {
+            project: "shop",
+            revision: 1,
+            app: &app,
+            prices: PROPOSED,
+            pods: &pods,
+            volumes: &volumes,
+            hostnames: &[],
+            stored_secrets: &BTreeSet::new(),
+            latest_jobs: &[],
+        });
+        assert!(report.findings.iter().any(|f| f.id == "mem-pressure:hot"));
+        assert!(report.findings.iter().any(|f| f.id == "rightsize:idle"));
+        assert!(report.findings.iter().any(|f| f.id == "vol-full:main"));
+        assert!(report.findings.iter().any(|f| f.id == "vol-high:cache"));
     }
 }

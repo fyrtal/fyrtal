@@ -3829,7 +3829,7 @@ async function projectView(name, tab) {
   // Wizard to configure automated encrypted S3 backups on a database that has none yet.
   const setupBackupDialog = (node) => {
     const existingBuckets = graph().nodes.filter((n) => n.kind === 'bucket').map((n) => n.name);
-    const isPg = node.engine !== 'redis';
+    const isPg = node.engine === 'postgres';
     formDialog({
       title: `Set up S3 backups for ${node.name}`,
       intro: existingBuckets.length
@@ -3951,7 +3951,7 @@ async function projectView(name, tab) {
     const restore = () => formDialog({
       title: `Restore ${node.name}`,
       intro: `The database becomes exactly what the backup holds. A dump of it as it is now is kept in the bucket first, and its connections are closed once when the restored copy takes its place. Leave both fields empty for the latest dump.${pointInTime ? ' Or give a moment: the database comes back as it was at that second.' : ''}`,
-      fields: [{ key: 'dump', label: 'Dump', placeholder: '20261128T020000Z.pgdump.enc', hint: 'As a backup\'s log names it.' },
+      fields: [{ key: 'dump', label: 'Dump', placeholder: node.engine === 'sqlite' ? '20261128T020000Z.sql.enc' : '20261128T020000Z.pgdump.enc', hint: 'As a backup\'s log names it.' },
         ...(pointInTime ? [{ key: 'time', label: 'Or a moment, in UTC', placeholder: '2026-11-28T15:13:07Z' }] : []),
         { key: 'confirm', label: `Type ${node.name} to confirm`, placeholder: node.name }],
       submit: 'Restore',
@@ -4543,13 +4543,12 @@ async function projectView(name, tab) {
         return box;
       })() : null,
       node.kind === 'database' && node.backup && pods.length ? backupPanel(node)
-        : node.kind === 'database' && node.engine === 'sqlite' ? [
-          h('h3', null, 'Off-host S3 backups'),
-          h('p', { class: 'muted' }, 'Not built for SQLite yet. The volume\'s snapshots, listed under Volumes, still cover it on this host.'),
-        ] : node.kind === 'database' && !node.backup && canWrite() && inDraft ? [
+        : node.kind === 'database' && !node.backup && canWrite() && inDraft ? [
           h('div', { class: 'row' }, h('h3', { class: 'grow' }, 'Off-host S3 backups'),
             h('button', { class: 'small', onclick: () => setupBackupDialog(node) }, 'Set up S3 backups…')),
-          h('p', { class: 'muted' }, 'Snapshots live on the same host. Add an S3 bucket backup for encrypted off-host dumps and point-in-time recovery.'),
+          h('p', { class: 'muted' }, node.engine === 'postgres'
+            ? 'Snapshots live on the same host. Add an S3 bucket backup for encrypted off-host dumps and point-in-time recovery.'
+            : 'Snapshots live on the same host. Add an S3 bucket backup for encrypted off-host dumps.'),
         ] : null,
       node.kind === 'database' && node.engine === 'postgres' && pods.length ? importPanel(node) : null,
       node.kind === 'job' ? [
@@ -5298,7 +5297,7 @@ jobs:
           FYRTAL_TOKEN: \${{ secrets.FYRTAL_TOKEN }}
         run: |
           curl -fsSL "$FYRTAL_URL/cli/fyrtal-linux-amd64" -o fyrtal && chmod +x fyrtal
-          ./fyrtal apply fyrtal.yaml`;
+          ./fyrtal deploy --file fyrtal.yaml`;
     }
     if (target === 'gitlab') {
       return `# .gitlab-ci.yml
@@ -5313,7 +5312,7 @@ deploy:
     - docker build -t "$IMAGE" . && docker push "$IMAGE"
     - sed -i "s|image: .*|image: $IMAGE|" fyrtal.yaml
     - wget -qO fyrtal "${origin}/cli/fyrtal-linux-amd64" && chmod +x fyrtal
-    - FYRTAL_URL="${origin}" ./fyrtal apply fyrtal.yaml`;
+    - FYRTAL_URL="${origin}" ./fyrtal deploy --file fyrtal.yaml`;
     }
     return `# Install the matching CLI from this installation (macOS arm64 / Linux amd64)
 curl -fsSL "${origin}/cli/fyrtal-darwin-arm64" -o /usr/local/bin/fyrtal && chmod +x /usr/local/bin/fyrtal
@@ -5321,9 +5320,9 @@ curl -fsSL "${origin}/cli/fyrtal-darwin-arm64" -o /usr/local/bin/fyrtal && chmod
 export FYRTAL_URL="${origin}"
 export FYRTAL_TOKEN="<paste-project-token>"
 
-# Plan and apply your spec
-fyrtal plan fyrtal.yaml
-fyrtal apply fyrtal.yaml
+# Plan and deploy your spec
+fyrtal plan --file fyrtal.yaml
+fyrtal deploy --file fyrtal.yaml
 
 # Forward a private database or service port to localhost
 fyrtal proxy ${view.name} ${firstSvc ? firstSvc.name : 'main'} --local 8080`;
@@ -5857,7 +5856,7 @@ async function openCommandPalette() {
 
   const items = [
     { label: 'Projects', meta: 'Workspace', run: () => { location.hash = '#/projects'; } },
-    { label: 'New project', meta: 'Action', run: () => { location.hash = '#/projects/new'; } },
+    ...(canWrite() ? [{ label: 'New project', meta: 'Action', run: () => { location.hash = '#/new'; } }] : []),
     { label: 'Organization & Settings', meta: 'Account', run: () => { location.hash = '#/organization'; } },
     { label: 'API tokens', meta: 'Access', run: () => { location.hash = '#/organization/tokens'; } },
   ];
